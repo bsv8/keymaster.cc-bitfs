@@ -48,7 +48,6 @@ export async function deleteBitfsDownload(input: DeleteDownloadOptions): Promise
     const sessions = (await createBitfsSessionJournal(journal).list())
       .filter(item => item.role === "buyer" && item.seedHashHex === seed && item.ownerPublicKeyHex === owner);
     await deletePrefix(content, `bitfs-staging/by-seed/${seed}/`);
-    for (const item of sessions) await deletePrefix(content, `bitfs-staging/${item.sessionId}/`);
     const account = await createBitfsFundingLedger(journal).getAccount({
       ownerPublicKeyHex: owner, network, seedHashHex: seed, nowMs: Date.now(),
     });

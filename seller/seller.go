@@ -16,7 +16,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"mime"
 	"os"
 	"path/filepath"
@@ -32,6 +31,7 @@ import (
 	"github.com/bsv8/BitFSProtocol/protocol"
 	protocolseller "github.com/bsv8/BitFSProtocol/seller"
 	"github.com/bsv8/BitFSProtocol/wire"
+	"github.com/bsv8/keymaster.cc-bitfs/arbitration"
 )
 
 const (
@@ -67,8 +67,8 @@ type Seller struct {
 	RootID string
 	// Arbiters are the arbiter public keys this server offers in quotes.
 	Arbiters []protocol.PublicKey
-	// Arbitration 查询池指定仲裁方的真实认证费率；不可缺省为零。
-	Arbitration ArbitrationFees
+	// Arbitration 校验池指定的仲裁方在本地可信服务目录内。
+	Arbitration arbitration.Resolver
 	// SubmitClose submits the persisted, exact close transaction.
 	SubmitClose func(context.Context, CloseSubmission) error
 	// QuoteTTL is the quote validity; defaults to 300s.
@@ -330,22 +330,16 @@ func (s *Seller) PrepareDelivery(ctx context.Context, sessionID string, kind5 []
 		return nil, fmt.Errorf("sell: reject delivery request: %w", err)
 	}
 	if s.Arbitration == nil {
-		return nil, errors.New("sell: arbitration fee resolver is required before delivery")
+		return nil, errors.New("sell: trusted arbiter directory is required")
 	}
-	info, err := s.Arbitration(ctx, append([]byte(nil), poolEvidence.Opening.ArbiterPublicKey...))
-	if err != nil {
-		return nil, fmt.Errorf("sell: arbitration fee query: %w", err)
-	}
-	fee := new(big.Int).Mul(new(big.Int).SetUint64(info.PerItemSat), new(big.Int).SetUint64(uint64(len(summary.ContentHashes))))
-	fee.Add(fee, new(big.Int).SetUint64(info.BaseSat))
-	if !fee.IsUint64() {
-		return nil, errors.New("sell: arbitration fee overflows uint64")
+	if _, err := s.Arbitration.Select(ctx, [][]byte{poolEvidence.Opening.ArbiterPublicKey}); err != nil {
+		return nil, fmt.Errorf("sell: select arbiter: %w", err)
 	}
 	details, err := pool.DeriveOpeningDetails(poolEvidence.Opening)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := pool.BuildArbitrationPaymentFromClaim(details.PoolOutputSatoshis, details.PoolLockingScript, poolEvidence.Opening.RefundTemplateRaw, uint32(summary.PaymentSequence), uint64(summary.SellerAmountAfterSatoshis), fee.Uint64()); err != nil {
+	if _, err := pool.BuildArbitrationPaymentFromClaim(details.PoolOutputSatoshis, details.PoolLockingScript, poolEvidence.Opening.RefundTemplateRaw, uint32(summary.PaymentSequence), uint64(summary.SellerAmountAfterSatoshis)); err != nil {
 		return nil, fmt.Errorf("sell: insufficient complete delivery capacity: %w", err)
 	}
 	signedQuote, err := content.DecodeSignedFileQuote(quoteRaw)

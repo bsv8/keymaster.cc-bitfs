@@ -13,10 +13,8 @@ import { readUvarintFrames, writeUvarintFrame } from "bitcoin-libp2p/stream";
 import { Kind, MAX_WIRE_BYTES } from "sat-subscription-protocol/protocol";
 import { parse as parseWire } from "sat-subscription-protocol/wire";
 import { newPublish, newRequestId, newSubscribe, parseActionResult, parsePublish } from "sat-subscription-protocol/client";
-import { BITFS_PROTOCOL_ID, MAX_WIRE_FRAME_BYTES, readArtifacts, writeArtifact } from "bitfs-protocol/transport";
+import { BITFS_PROTOCOL_ID, readArtifacts, writeArtifact } from "bitfs-protocol/transport";
 import { parse as parseArtifact } from "bitfs-protocol";
-import { decode } from "cborg";
-import type { BitfsArbiter } from "../buyerRuntime.js";
 
 export { BITFS_PROTOCOL_ID, readArtifacts, writeArtifact };
 
@@ -95,33 +93,4 @@ export async function openGateway(host: Libp2p, address: string, signal: AbortSi
     },
     close: async () => stream.close().catch(() => undefined),
   };
-}
-
-export async function arbitrationPrices(host: Libp2p, endpoint: BitfsArbiter, signal: AbortSignal) {
-  const bounded = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
-  const connection = await host.dial(multiaddr(endpoint.address), { signal: bounded });
-  authenticateConnection(connection, { publicKey: hexToBytes(endpoint.publicKeyHex) });
-  const stream = await connection.newStream("/bitfs/arbitration/info/1.0.0", { signal: bounded });
-  const frames = readUvarintFrames(stream, { signal: bounded, maxInboundFrameBytes: MAX_WIRE_FRAME_BYTES });
-  try {
-    const reply = frames.next();
-    void reply.catch(() => undefined);
-    if (!writeUvarintFrame(stream, Uint8Array.of(1))) await stream.onDrain({ signal: bounded });
-    const frame = await reply;
-    if (frame.done) throw new Error("BitFS arbiter did not respond");
-    const outer: unknown = decode(frame.value);
-    if (!Array.isArray(outer) || outer[0] !== 1 || outer[1] !== 0 || outer[2] !== 0 || !(outer[3] instanceof Uint8Array)) {
-      throw new Error("BitFS invalid arbiter fee envelope");
-    }
-    const data: unknown = decode(outer[3]);
-    if (!Array.isArray(data) || data.length !== 9 || data[0] !== 2 || data[1] !== peerIdForKey(endpoint.publicKeyHex)
-      || data[8] !== "content-item" || !Number.isSafeInteger(data[3]) || data[3] < 1
-      || !Number.isSafeInteger(data[4]) || data[4] < 0) {
-      throw new Error("BitFS invalid arbiter fee schedule");
-    }
-    return { base: String(data[3]), perItem: String(data[4]) };
-  } finally {
-    await frames.return?.();
-    await stream.close().catch(() => undefined);
-  }
 }

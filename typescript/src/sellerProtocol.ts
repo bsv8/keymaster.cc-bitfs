@@ -60,14 +60,13 @@ export interface BitfsSellerProtocolDeps {
   serialize?(id: string, run: () => Promise<void>): Promise<void>;
   onDelivered?(id: string): Promise<void>;
   onPaid?(id: string): void;
-  /** 所选仲裁服务的认证费率，按当前实际内容条目数计算。 */
-  arbitrationFee(arbiterPublicKeyHex: string, itemCount: number): Promise<bigint>;
   /** 当前 Key 的受限签名器。 */
   signer: Signer;
   /** Keymaster 应用会话 journal。 */
   sessions: BitfsSessionJournal;
   /** 本地内容解析/读取端口。 */
   content: BitfsSellerContentResolver;
+  trustedArbiter(publicKeyHex: string): Promise<boolean>;
   /** 先入 outbox 再广播的交易器。 */
   broadcaster: Pick<BitfsTransactionBroadcaster, "submit" | "resume" | "reconcile" | "retry">;
   /** 当前 owner 压缩公钥。 */
@@ -306,8 +305,8 @@ export class BitfsSellerProtocol implements BitfsSellerProtocolPort {
       const quoteRaw = selectedQuote.raw;
       const pool = await this.poolEvidence(record);
       const summary = await inspectSellerDeliveryRequest(await this.facts(), { quoteRaw, pool, requestRaw: input.bytes });
-      const fee = await this.deps.arbitrationFee(toHex(pool.opening.arbiterPublicKey), summary.contentHashes.length);
-      await assertBitfsDeliveryCapacity(pool, summary, fee);
+      if (!await this.deps.trustedArbiter(toHex(pool.opening.arbiterPublicKey))) throw new Error("费用池仲裁方未配置可信服务");
+      await assertBitfsDeliveryCapacity(pool, summary);
       this.assertCurrent(record);
       record = await this.deps.sessions.putEvidence(record.sessionId, record.revision,
         `kind1-request-quote-${toHex(summary.paymentAuthorizationID)}`, quoteRaw, this.deps.nowMs());

@@ -1158,12 +1158,6 @@ function reconstructPreparedFunding(
   const opening = pool && account.utxos.find((item) => outpointKey(item) === pool.openingOutpoint);
   const transaction = account.transactions.find((item) => item.txid === txid && item.purpose === "opening");
   if (!pool || !opening || !transaction || view.canonicalTxid !== txid) throw new BitfsFundingError("integrity", "FundingTx 恢复索引不完整");
-  const inputTotal = transaction.inputOutpoints.reduce((sum, key) => {
-    const utxo = account.utxos.find((item) => outpointKey(item) === key);
-    if (!utxo) throw new BitfsFundingError("integrity", `FundingTx 输入 ${key} 不在资金账本中`);
-    return sum + BigInt(utxo.valueSatoshis);
-  }, 0n);
-  const outputTotal = view.outputs.reduce((sum, item) => sum + BigInt(item.valueSatoshis), 0n);
   const changeOutput = view.outputs[1];
   return {
     sessionId,
@@ -1173,8 +1167,31 @@ function reconstructPreparedFunding(
     inputOutpoints: [...transaction.inputOutpoints],
     changeSatoshis: changeOutput ? String(changeOutput.valueSatoshis) : "0",
     ...(changeOutput ? { changeScriptHex: changeOutput.scriptHex } : {}),
-    feeSatoshis: (inputTotal - outputTotal).toString(10),
+    feeSatoshis: openingFee(account, transaction, view.outputs),
   };
+}
+
+/** 已观察开池交易的输入与输出已由专款账本逐项核对。 */
+export function observedBitfsOpeningFee(account: BitfsFundingAccount, poolId: string): string {
+  const pool = requirePool(account, poolId);
+  const transaction = requireTransaction(account, pool.fundingTxid, "opening");
+  if (transaction.state !== "observed") throw new BitfsFundingError("integrity", "开池交易尚未观察，无法确认实际矿工费");
+  return openingFee(account, transaction, transaction.expectedOutputs);
+}
+
+function openingFee(
+  account: BitfsFundingAccount,
+  transaction: BitfsFundingTransaction,
+  outputs: readonly { valueSatoshis: string | number }[],
+): string {
+  const inputTotal = transaction.inputOutpoints.reduce((sum, key) => {
+    const utxo = account.utxos.find((item) => outpointKey(item) === key);
+    if (!utxo) throw new BitfsFundingError("integrity", `FundingTx 输入 ${key} 不在资金账本中`);
+    return sum + BigInt(utxo.valueSatoshis);
+  }, 0n);
+  const fee = inputTotal - outputs.reduce((sum, item) => sum + BigInt(item.valueSatoshis), 0n);
+  if (fee < 0n) throw new BitfsFundingError("integrity", "FundingTx 输入金额小于输出金额");
+  return fee.toString(10);
 }
 
 function requireTransaction(account: BitfsFundingAccount, txid: string, purpose?: BitfsFundingTransactionPurpose): BitfsFundingTransaction {

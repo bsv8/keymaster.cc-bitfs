@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strconv"
 	"sync"
 	"time"
 
@@ -313,10 +314,12 @@ func (p *BuyerPorts) OpenPool(ctx context.Context, command scheduler.Command) er
 		// never silently continue as if the session existed.
 		return p.unknown(command, command.PoolID)
 	}
+	actualOpeningFee := strconv.FormatUint(preparation.Funding.Fee, 10)
 	if err := p.emit("opened-"+command.PoolID, scheduler.Event{
-		Type:      "opened",
-		PoolID:    command.PoolID,
-		CommandID: command.CommandID,
+		Type:             "opened",
+		PoolID:           command.PoolID,
+		CommandID:        command.CommandID,
+		ActualOpeningFee: &actualOpeningFee,
 	}); err != nil {
 		return err
 	}

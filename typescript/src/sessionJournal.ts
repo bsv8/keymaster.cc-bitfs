@@ -63,7 +63,7 @@ export type BitfsSellerPhase =
 
 /** 独立保存的 exact 报文/交易/证据字节的稳定名称。 */
 type BitfsFixedEvidenceName =
-  | "arbitration-endpoint" | "arbitration-fee" | "arbitration-sign-digest" | "arbitration-signature"
+  | "arbitration-endpoint" | "arbitration-sign-digest" | "arbitration-signature"
   | "kind1-quote"
   | "kind2-opening-request"
   | "kind3-opening-response"
@@ -305,7 +305,7 @@ const allPhases = new Set<BitfsBuyerPhase | BitfsSellerPhase>([
 ]);
 
 const evidenceNames = new Set<BitfsFixedEvidenceName>([
-  "arbitration-endpoint", "arbitration-fee", "arbitration-sign-digest", "arbitration-signature",
+  "arbitration-endpoint", "arbitration-sign-digest", "arbitration-signature",
   "kind1-quote", "kind2-opening-request", "kind3-opening-response", "kind4-funding-delivery",
   "kind5-content-request", "kind6-content-delivery", "kind7-payment-update", "kind8-arbitration-request",
   "kind9-arbitration-response", "kind10-retrieval-request", "kind11-retrieval-response", "kind12-close-request",

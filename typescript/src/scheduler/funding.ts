@@ -1,11 +1,9 @@
 import type { Command } from "keymaster-trade-scheduler";
 
-/** 开池使用调度命令冻结的金额与计件预算，不重新按一个内容项报价。 */
+/** 开池使用调度命令确定的金额。 */
 export function schedulerOpeningBudget(command: Extract<Command, { type: "open" }>) {
   return {
     amount: BigInt(command.amount),
-    arbitrationReserve: BigInt(command.reserve) - BigInt(command.quote.fees.settlement),
-    arbitrationItemCount: Math.max(1, command.blockCapacity),
   };
 }
 

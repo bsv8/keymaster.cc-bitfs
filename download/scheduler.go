@@ -329,13 +329,12 @@ func Run(ctx context.Context, options Options) (*bitfs.PurchaseResult, error) {
 	quotes := &quoteSource{records: map[string]*host.QuoteRecord{}}
 	var loop *host.Loop
 	var (
-		versionsMu      sync.Mutex
-		versions        = map[string]int64{}
-		arbitrationFees = map[string]arbitration.Info{}
-		sellerSessions  = map[string]map[string]string{}
-		manifestOnce    bool
-		votesMu         sync.Mutex
-		votes           = map[string]string{}
+		versionsMu     sync.Mutex
+		versions       = map[string]int64{}
+		sellerSessions = map[string]map[string]string{}
+		manifestOnce   bool
+		votesMu        sync.Mutex
+		votes          = map[string]string{}
 	)
 	quoteForSession := func(sessionID string) (host.Peer, error) {
 		peersMu.Lock()
@@ -421,16 +420,13 @@ func Run(ctx context.Context, options Options) (*bitfs.PurchaseResult, error) {
 			_ = session.Close()
 			return "", "", nil, errors.New("download: quote offers no arbiter")
 		}
-		arbiterPublicKey, feeInfo, err := options.Arbitration.Select(readCtx, arbiters)
+		arbiterPublicKey, err := options.Arbitration.Select(readCtx, arbiters)
 		if err != nil {
 			untrackSession(session)
 			_ = session.Close()
 			return "", "", nil, err
 		}
 		sessionID := hex.EncodeToString(randomRunID())
-		versionsMu.Lock()
-		arbitrationFees[sessionID] = feeInfo
-		versionsMu.Unlock()
 		quotes.set(sellerID, sessionID, &host.QuoteRecord{
 			QuoteRaw:         raw,
 			SellerPublicKey:  sellerPublicKey,
@@ -546,7 +542,7 @@ func Run(ctx context.Context, options Options) (*bitfs.PurchaseResult, error) {
 			TailPrice:  &tail,
 			MaxBlocks:  int64(terms.MaxBlocksPerBatch),
 			Fees: scheduler.Fees{Version: 1, Opening: fmt.Sprint(minerFee), Settlement: fmt.Sprint(minerFee),
-				ArbitrationBase: fmt.Sprint(arbitrationFees[sessionID].BaseSat), ArbitrationPerItem: fmt.Sprint(arbitrationFees[sessionID].PerItemSat)},
+				ArbitrationBase: "0", ArbitrationPerItem: "0"},
 		}
 		versionsMu.Unlock()
 		eventID := fmt.Sprintf("quote-%s-%d", sessionID, version)

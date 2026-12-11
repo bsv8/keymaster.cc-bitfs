@@ -418,11 +418,8 @@ func (r *runtime) serve(ctx context.Context, stop <-chan struct{}) error {
 	}
 	service := &seller.Seller{
 		Sessions: sessions, Catalog: catalogAdapter{index}, Pricing: prices, RootID: "standalone",
-		Signer: r.signer, Facts: facts, Arbiters: arbiters,
-		Arbitration: func(ctx context.Context, key []byte) (seller.ArbitrationFee, error) {
-			_, info, err := r.arbiters.Select(ctx, [][]byte{key})
-			return seller.ArbitrationFee{BaseSat: info.BaseSat, PerItemSat: info.PerItemSat}, err
-		},
+		Signer: r.signer, Facts: facts, Arbiters: arbiters, Arbitration: r.arbiters,
+
 		SubmitClose: r.submitClose,
 	}
 	trade, err := seller.NewRuntime(ctx, seller.RuntimeOptions{

@@ -69,8 +69,6 @@ type PurchaseResult struct {
 	RecommendedNames []string
 }
 
-const defaultPurchaseFeeReserve = 2000
-
 // RunPurchase drives the buyer side of one session: quote, opening, seed,
 // blocks, close and file assembly.
 func (t *BuyerTask) RunPurchase(ctx context.Context, session PurchaseSession, options PurchaseOptions) (*PurchaseResult, error) {
@@ -125,14 +123,13 @@ func (t *BuyerTask) RunPurchase(ctx context.Context, session PurchaseSession, op
 		return nil, errors.New("bitfs: quote offers no arbiter")
 	}
 	var arbiter protocol.PublicKey
-	var feeInfo arbitration.Info
 	if !options.Resume {
 		if options.Arbitration == nil {
 			return nil, errors.New("bitfs: arbitration resolver required for a new pool")
 		}
-		arbiter, feeInfo, err = options.Arbitration.Select(ctx, arbiters)
+		arbiter, err = options.Arbitration.Select(ctx, arbiters)
 		if err != nil {
-			return nil, fmt.Errorf("bitfs: arbitration fee query: %w", err)
+			return nil, fmt.Errorf("bitfs: arbiter selection: %w", err)
 		}
 	}
 	sellerPublicKey, err := protocol.PublicKeyFromBytes(verified.SellerPublicKey())
@@ -141,7 +138,11 @@ func (t *BuyerTask) RunPurchase(ctx context.Context, session PurchaseSession, op
 	}
 	amount := options.PoolAmountSatoshis
 	if !options.Resume {
-		minimum, err := purchasePoolAmount(verified.Terms(), feeInfo)
+		minerFee, err := PoolSettlementFee(t.Signer.PublicKey(), sellerPublicKey, arbiter, t.MinerFeeRate)
+		if err != nil {
+			return nil, err
+		}
+		minimum, err := purchasePoolAmount(verified.Terms(), minerFee)
 		if err != nil {
 			return nil, err
 		}
@@ -149,7 +150,7 @@ func (t *BuyerTask) RunPurchase(ctx context.Context, session PurchaseSession, op
 			amount = minimum
 		}
 		if amount < minimum {
-			return nil, errors.New("bitfs: pool amount does not cover content, settlement and queried arbitration reserve")
+			return nil, errors.New("bitfs: pool amount does not cover content and settlement")
 		}
 	}
 	delay := options.RefundDelayBlocks
@@ -602,7 +603,7 @@ func (t *BuyerTask) exchangeContent(ctx context.Context, session PurchaseSession
 // the seed only; further blocks then require the scheduler path.
 // Actual batches always price from the verified seed, so a wrong quoted size
 // can only over- or under-fund this dev pool, never misprice content.
-func purchasePoolAmount(terms *content.FileQuoteTerms, fee arbitration.Info) (uint64, error) {
+func purchasePoolAmount(terms *content.FileQuoteTerms, minerFee uint64) (uint64, error) {
 	total := new(big.Int).SetUint64(terms.SeedPriceSatoshis)
 	blockCount := masterseed.BlockCountForSourceSize(terms.FileSizeBytes)
 	if blockCount > 0 {
@@ -614,16 +615,7 @@ func purchasePoolAmount(terms *content.FileQuoteTerms, fee arbitration.Info) (ui
 			))
 		}
 	}
-	items := blockCount
-	if items > uint64(terms.MaxBlocksPerBatch) {
-		items = uint64(terms.MaxBlocksPerBatch)
-	}
-	if items < 1 {
-		items = 1
-	} // Seed and tail blocks are each one content item.
-	total.Add(total, new(big.Int).SetUint64(defaultPurchaseFeeReserve))
-	total.Add(total, new(big.Int).SetUint64(fee.BaseSat))
-	total.Add(total, new(big.Int).Mul(new(big.Int).SetUint64(fee.PerItemSat), new(big.Int).SetUint64(items)))
+	total.Add(total, new(big.Int).SetUint64(minerFee))
 	if !total.IsUint64() {
 		return 0, errors.New("bitfs: pool budget overflows uint64")
 	}

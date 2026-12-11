@@ -757,8 +757,9 @@ export function createBitfsBuyerTask(deps: BitfsBuyerTaskDeps): BitfsBuyerTask {
       if (parsed.canonicalTxid !== txid || parsed.inputs.length !== 1) {
         throw new Error("BitFS 关池交易 txid 或池输入数量无效");
       }
+      // 免费仲裁池用尽购买预算时，关池交易中的买方零值输出不是可回收资金。
       const ownerOutputs = parsed.outputs
-        .filter((output) => output.scriptHex.toLowerCase() === deps.ownerP2pkhScriptHex.toLowerCase())
+        .filter((output) => output.scriptHex.toLowerCase() === deps.ownerP2pkhScriptHex.toLowerCase() && BigInt(output.valueSatoshis) > 0n)
         .map((output) => ({
           txid,
           vout: output.vout,

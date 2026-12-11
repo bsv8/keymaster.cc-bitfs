@@ -14,7 +14,7 @@ import {
   deleteBitfsDownload, prepareBitfsFunding, SCHEDULER_HOST_DEFAULTS, type BitfsArbiter, type BsvNetwork,
 } from "../index.js";
 import { directoryStore, indexDirectory, lockDirectory, publishDownload } from "./files.js";
-import { arbitrationPrices, BITFS_PROTOCOL_ID, openGateway, openHost, peerIdForKey, publicKeyHex, readArtifacts, sendFrame } from "./network.js";
+import { BITFS_PROTOCOL_ID, openGateway, openHost, peerIdForKey, publicKeyHex, readArtifacts, sendFrame } from "./network.js";
 import { openWallet, parseFundingTransaction } from "./wallet.js";
 
 interface Config {
@@ -97,7 +97,6 @@ async function get(config: Config, key: Uint8Array, wallet: Wallet, host: Libp2p
       }),
     }),
     arbitrationServices: async () => config.Arbiters,
-    arbitrationPrices: (arbiter, signal) => arbitrationPrices(host, arbiter, signal),
     blockHeight: wallet.blockHeight, feeRate: () => BigInt(config.FeeRate),
     async commit(content) { finalPath = await publishDownload(output, content); },
     onError(_seed, error) { failure = error; traceError(error); },
@@ -175,13 +174,8 @@ async function serve(config: Config, wallet: Wallet, host: Libp2p,
       signer: wallet.signer, ownerPublicKeyHex: wallet.owner, sessions, broadcaster, nowMs,
       generation: () => 1, runtimeInstanceId: () => runtimeInstanceId,
       content: createBitfsLocalSellerContentResolver({ content: catalog.content, nowMs, blockHeight: wallet.blockHeight }),
+      async trustedArbiter(key) { return config.Arbiters.some(endpoint => endpoint.publicKeyHex === key); },
       blockHeight: wallet.blockHeight, minRefundDelayBlocks: () => 2,
-      async arbitrationFee(arbiterPublicKeyHex, itemCount) {
-        const endpoint = config.Arbiters.find(item => item.publicKeyHex === arbiterPublicKeyHex);
-        if (!endpoint) throw new Error("Missing configured BitFS arbiter");
-        const pricing = await arbitrationPrices(host, endpoint, lifecycle.signal);
-        return BigInt(pricing.base) + BigInt(itemCount) * BigInt(pricing.perItem);
-      },
     });
     const streams = new Map<string, Stream>();
     const workers = new Set<Promise<unknown>>();

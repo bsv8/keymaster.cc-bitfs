@@ -35,13 +35,6 @@ type Pricing interface {
 	Effective(relativePath string) (seedPrice, blockPrice string, override bool)
 }
 
-type ArbitrationFee struct {
-	BaseSat    uint64
-	PerItemSat uint64
-}
-
-type ArbitrationFees func(context.Context, []byte) (ArbitrationFee, error)
-
 // CloseSubmission contains the exact signed transaction and its input evidence.
 // The host reports an uncertain broadcast with CloseBroadcastPendingError.
 type CloseSubmission struct {

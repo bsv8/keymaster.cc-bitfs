@@ -1,3 +1,7 @@
-# pnpm 默认的 24 小时发布年龄策略会阻断刚发布的 scheduler 依赖。
+# 精确放行本工作区采用的已验证发布版本。
 minimumReleaseAgeExclude:
-  - keymaster-trade-scheduler@0.4.0
+  - bitfs-protocol@0.7.0
+  - keymaster-trade-scheduler@0.4.1
+
+overrides:
+  "keymaster-multisig-pool@4.0.0>@bsv/sdk": 2.1.7

@@ -1,10 +1,6 @@
-// Package arbitration queries authenticated BitFS arbitration fee schedules.
-// The service directory is local policy; a seller cannot nominate an unknown
-// identity or supply a fee schedule. Wire v1 and info v2 are separate versions.
 package arbitration
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -12,8 +8,6 @@ import (
 	"time"
 
 	bitfsprotocol "github.com/bsv8/BitFSProtocol/protocol"
-	"github.com/bsv8/bitcoin-libp2p/streamio"
-	"github.com/fxamacker/cbor/v2"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -21,26 +15,15 @@ import (
 	ma "github.com/multiformats/go-multiaddr"
 )
 
-const InfoProtocol protocol.ID = "/bitfs/arbitration/info/1.0.0"
-const maxInfoBytes = 4096
-const maxSafeInteger uint64 = 9007199254740991
-
 type Endpoint struct {
 	Name         string `json:"name,omitempty"`
 	PublicKeyHex string `json:"publicKeyHex"`
 	Address      string `json:"address"`
 }
 
-type Info struct {
-	BaseSat          uint64
-	PerItemSat       uint64
-	RetentionSeconds uint64
-}
-
-// Resolver selects an offered, locally trusted arbiter and queries its fee.
-// Query failure must not fall back to fabricated fees or an untrusted key.
+// Resolver 从报价中选择本地配置的可信仲裁公钥。
 type Resolver interface {
-	Select(context.Context, [][]byte) (bitfsprotocol.PublicKey, Info, error)
+	Select(context.Context, [][]byte) (bitfsprotocol.PublicKey, error)
 }
 
 type Client struct {
@@ -82,32 +65,32 @@ func (e Endpoint) AddressInfo() (*peer.AddrInfo, error) {
 	return info, nil
 }
 
-func (c *Client) Select(ctx context.Context, offered [][]byte) (bitfsprotocol.PublicKey, Info, error) {
+func (c *Client) Select(ctx context.Context, offered [][]byte) (bitfsprotocol.PublicKey, error) {
+	if err := ctx.Err(); err != nil {
+		return bitfsprotocol.PublicKey{}, err
+	}
 	for _, endpoint := range c.Endpoints {
 		for _, key := range offered {
 			if hex.EncodeToString(key) != endpoint.PublicKeyHex {
 				continue
 			}
-			publicKey, err := bitfsprotocol.PublicKeyFromBytes(key)
-			if err != nil {
-				return bitfsprotocol.PublicKey{}, Info{}, err
+			if _, err := endpoint.AddressInfo(); err != nil {
+				return bitfsprotocol.PublicKey{}, err
 			}
-			info, err := c.Query(ctx, endpoint)
-			return publicKey, info, err
+			return bitfsprotocol.PublicKeyFromBytes(key)
 		}
 	}
-	return bitfsprotocol.PublicKey{}, Info{}, errors.New("arbitration: quote offers no locally trusted arbiter")
+	return bitfsprotocol.PublicKey{}, errors.New("arbitration: quote offers no locally trusted arbiter")
 }
 
-// Query uses the buyer's existing host, with bounded connect/write/read and
-// cancellation. libp2p authenticates the pinned peer during the connection.
-func (c *Client) Query(ctx context.Context, endpoint Endpoint) (Info, error) {
+// Check 验证配置的 PeerID 并协商仲裁流，不发送业务请求。
+func (c *Client) Check(ctx context.Context, endpoint Endpoint) error {
 	if c.Host == nil {
-		return Info{}, errors.New("arbitration: host required")
+		return errors.New("arbitration: host required")
 	}
 	remote, err := endpoint.AddressInfo()
 	if err != nil {
-		return Info{}, err
+		return err
 	}
 	timeout := c.Timeout
 	if timeout <= 0 {
@@ -116,104 +99,14 @@ func (c *Client) Query(ctx context.Context, endpoint Endpoint) (Info, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := c.Host.Connect(ctx, *remote); err != nil {
-		return Info{}, fmt.Errorf("arbitration: connect: %w", err)
+		return err
 	}
-	stream, err := c.Host.NewStream(ctx, remote.ID, InfoProtocol)
-	if err != nil {
-		return Info{}, fmt.Errorf("arbitration: info stream: %w", err)
-	}
-	defer stream.Close()
-	stop := context.AfterFunc(ctx, func() { _ = stream.Reset() })
-	defer stop()
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = stream.SetDeadline(deadline)
-	}
-	framer, err := streamio.NewUvarintFramer(stream, streamio.WithMaxInboundFrameBytes(maxInfoBytes))
-	if err != nil {
-		return Info{}, err
-	}
-	if err := framer.WriteFrame([]byte{1}); err != nil {
-		_ = stream.Reset()
-		return Info{}, fmt.Errorf("arbitration: info write: %w", err)
-	}
-	raw, err := framer.ReadFrame()
-	if err != nil {
-		_ = stream.Reset()
-		return Info{}, fmt.Errorf("arbitration: info read: %w", err)
-	}
-	if err := ctx.Err(); err != nil {
-		return Info{}, err
-	}
-	return DecodeInfo(raw, remote.ID)
-}
-
-// DecodeInfo validates the external canonical response envelope and info v2.
-// Legacy per-KiB info is deliberately not accepted as per-item pricing.
-func DecodeInfo(raw []byte, expected peer.ID) (Info, error) {
-	mode, err := (cbor.DecOptions{IndefLength: cbor.IndefLengthForbidden, TagsMd: cbor.TagsForbidden,
-		MaxArrayElements: 32, MaxMapPairs: 16, MaxNestedLevels: 8}).DecMode()
-	if err != nil {
-		return Info{}, err
-	}
-	var envelope []cbor.RawMessage
-	if err := mode.Unmarshal(raw, &envelope); err != nil {
-		return Info{}, fmt.Errorf("arbitration: invalid info envelope: %w", err)
-	}
-	enc, err := cbor.CanonicalEncOptions().EncMode()
-	if err != nil {
-		return Info{}, err
-	}
-	var value any
-	if err := mode.Unmarshal(raw, &value); err != nil {
-		return Info{}, err
-	}
-	canonical, err := enc.Marshal(value)
-	if err != nil || !bytes.Equal(raw, canonical) {
-		return Info{}, errors.New("arbitration: noncanonical envelope")
-	}
-	var version, status, kind uint64
-	if len(envelope) < 2 || mode.Unmarshal(envelope[0], &version) != nil || version != 1 || mode.Unmarshal(envelope[1], &status) != nil {
-		return Info{}, errors.New("arbitration: invalid envelope version/status")
-	}
-	if status == 1 {
-		var code, trace string
-		var retryable bool
-		var delay uint64
-		if len(envelope) != 6 || mode.Unmarshal(envelope[2], &code) != nil || mode.Unmarshal(envelope[3], &retryable) != nil || mode.Unmarshal(envelope[4], &delay) != nil || mode.Unmarshal(envelope[5], &trace) != nil {
-			return Info{}, errors.New("arbitration: invalid error envelope")
+	for _, path := range []protocol.ID{"/bitfs/arbitration/submit/1.0.0", "/bitfs/arbitration/retrieve/1.0.0"} {
+		stream, err := c.Host.NewStream(ctx, remote.ID, path)
+		if err != nil {
+			return err
 		}
-		return Info{}, fmt.Errorf("arbitration: service rejected info: %s (retryable=%t, retryAfterMs=%d)", code, retryable, delay)
+		_ = stream.Reset()
 	}
-	if status != 0 || len(envelope) != 4 || mode.Unmarshal(envelope[2], &kind) != nil || kind != 0 {
-		return Info{}, errors.New("arbitration: expected info success envelope Kind 0")
-	}
-	var body []byte
-	if err := mode.Unmarshal(envelope[3], &body); err != nil {
-		return Info{}, errors.New("arbitration: info body must be bytes")
-	}
-	var fields []cbor.RawMessage
-	if err := mode.Unmarshal(body, &fields); err != nil || len(fields) != 9 {
-		return Info{}, errors.New("arbitration: info v2 requires 9 fields; per-KiB info is unsupported")
-	}
-	var infoVersion uint64
-	var id, unit string
-	if mode.Unmarshal(fields[0], &infoVersion) != nil || infoVersion != 2 {
-		return Info{}, errors.New("arbitration: info v2/content-item required; legacy pricing rejected")
-	}
-	if mode.Unmarshal(fields[1], &id) != nil || id != expected.String() {
-		return Info{}, errors.New("arbitration: info peer identity mismatch")
-	}
-	if mode.Unmarshal(fields[8], &unit) != nil || unit != "content-item" {
-		return Info{}, errors.New("arbitration: content-item fee unit required")
-	}
-	var info Info
-	for i, target := range map[int]*uint64{3: &info.BaseSat, 4: &info.PerItemSat, 5: &info.RetentionSeconds} {
-		if mode.Unmarshal(fields[i], target) != nil || *target > maxSafeInteger {
-			return Info{}, fmt.Errorf("arbitration: invalid info field %d", i)
-		}
-	}
-	if info.BaseSat == 0 {
-		return Info{}, errors.New("arbitration: base fee must be positive")
-	}
-	return info, nil
+	return nil
 }

@@ -4,6 +4,9 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+overrides:
+  keymaster-multisig-pool@4.0.0>@bsv/sdk: 2.1.7
+
 importers:
 
   .:
@@ -39,8 +42,8 @@ importers:
         specifier: 0.3.2
         version: 0.3.2
       bitfs-protocol:
-        specifier: 0.6.0
-        version: 0.6.0
+        specifier: 0.7.0
+        version: 0.7.0
       bsv8-channel-protocol:
         specifier: 0.6.0
         version: 0.6.0
@@ -48,8 +51,8 @@ importers:
         specifier: 5.1.6
         version: 5.1.6
       keymaster-trade-scheduler:
-        specifier: 0.4.0
-        version: 0.4.0
+        specifier: 0.4.1
+        version: 0.4.1
       keymaster-utxo-manager:
         specifier: 0.7.0
         version: 0.7.0
@@ -89,9 +92,11 @@ packages:
 
   '@chainsafe/libp2p-noise@17.0.0':
     resolution: {integrity: sha512-vwrmY2Y+L1xYhIDiEpl61KHxwrLCZoXzTpwhyk34u+3+6zCAZPL3GxH3i2cs+u5IYNoyLptORdH17RKFXy7upA==}
+    deprecated: Replaced by @libp2p/noise
 
   '@chainsafe/libp2p-yamux@8.0.1':
     resolution: {integrity: sha512-pJsqmUg1cZRJZn/luAtQaq0uLcVfExo51Rg7iRtAEceNYtsKUi/exfegnvTBzTnF1CGmTzVEV3MCLsRhqiNyoA==}
+    deprecated: Replaced by @libp2p/yamux
 
   '@chainsafe/netmask@2.0.0':
     resolution: {integrity: sha512-I3Z+6SWUoaljh3TBzCnCxjlUyN8tA+NAk5L6m9IxvCf1BENQTePzPMis97CoN/iMW1St3WN+AWCCRp+TTBRiDg==}
@@ -344,8 +349,8 @@ packages:
   bitcoin-libp2p@0.3.2:
     resolution: {integrity: sha512-5d/u7zFVYlEhRhLH01+XL7uB/W2VvCbsclto8KV0095LycQNVasPv4YSEngxNvt68KLUKhWUDLphl4D/nZ4OpA==}
 
-  bitfs-protocol@0.6.0:
-    resolution: {integrity: sha512-+QcqRUjCWq2T9yjMl/ijK7VRHvZxvQiUqpseYhvz7jBFePs9V9XP7hDT5MM4d3ERRBSEX75fN83WLoOySZhONQ==}
+  bitfs-protocol@0.7.0:
+    resolution: {integrity: sha512-FIdiQJEppOoySKz5swtl08UahTQNfI+ZS2XSAC6M+AC/rS6HtN3mMTgcZshi2QcR5vIaGgYpn0kuj/AxsChSLQ==}
 
   bsv8-channel-protocol@0.6.0:
     resolution: {integrity: sha512-BswoqVkrKLPkRUxzb/aAW2QILJm3Io5tznxJtIGzM/cJCgskCErNmvHlNiZqI8Tp7a+DAkPOSpf6ux8GxUPsxQ==}
@@ -454,8 +459,8 @@ packages:
     resolution: {integrity: sha512-/74xS1It1qMd2M6atx9gwCefhjHhXWjHUgV4MX018JuKEe6LcwNj6ryHxXeozqf3PpnK7CzXMyh1Whbm9kGVVQ==}
     engines: {node: '>=18.0.0'}
 
-  keymaster-trade-scheduler@0.4.0:
-    resolution: {integrity: sha512-w3KXzKmCVN9p6DJ2ynv7Til6c4gcu5IAO4PedRZoEQLfRtOztJe1Rp/C19JlPJxq941wsqWze7gxYVoiub60oQ==}
+  keymaster-trade-scheduler@0.4.1:
+    resolution: {integrity: sha512-l+gr1rZM43BNB9M6eO3DIg0Zs/gjst47G5tHPyoOu4YeJASkHZFMhll0BJmIUKUZjcCj/P6P9z7tpUyuHHWxEQ==}
 
   keymaster-utxo-manager@0.7.0:
     resolution: {integrity: sha512-/AhOUaiwybJ33Ao+TFvgJtaiCIU08jO9lfNNyRV3dGCIlprQ6Qe91mKlBVXQFGZwW7MIBXPk6VoCnCCL1E9Ohg==}
@@ -1171,7 +1176,7 @@ snapshots:
       - react-native-webrtc
       - utf-8-validate
 
-  bitfs-protocol@0.6.0:
+  bitfs-protocol@0.7.0:
     dependencies:
       '@bsv/sdk': 2.0.5
       '@noble/curves': 2.0.1
@@ -1329,7 +1334,7 @@ snapshots:
     dependencies:
       '@bsv/sdk': 2.1.7
 
-  keymaster-trade-scheduler@0.4.0: {}
+  keymaster-trade-scheduler@0.4.1: {}
 
   keymaster-utxo-manager@0.7.0: {}
 

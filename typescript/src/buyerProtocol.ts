@@ -102,7 +102,6 @@ export interface BitfsVerifiedDownload {
 export interface BitfsBuyerProtocolDeps {
   serialize?(id: string, run: () => Promise<void>): Promise<void>;
   arbitrationServices?(): Promise<readonly { publicKeyHex: string; address: string; enabled?: boolean }[]>;
-  arbitrationReserveSatoshis?: bigint;
   /** 共用的买方需求、报价与开池任务。 */
   task: BitfsBuyerFunding;
   /** 保存买方会话与 exact Artifact 的本地 journal。 */
@@ -112,7 +111,6 @@ export interface BitfsBuyerProtocolDeps {
   /** 已验收内容的下载暂存区。 */
   contentStore: BitfsStore;
   transportSignal?: AbortSignal;
-  stageContent?(record: BitfsSessionRecord, blockHashHex: string | undefined, bytes: Uint8Array): Promise<void>;
   commitContent(content: BitfsVerifiedDownload): Promise<void>;
   /** 同 Seed 多卖家共用的唯一 Block 归属和逐池付款预算。 */
   downloadPlan: BitfsBuyerDownloadPlan;
@@ -186,7 +184,7 @@ export class BitfsBuyerProtocol {
   constructor(private readonly deps: BitfsBuyerProtocolDeps) {}
 
   /** 报价连接可以早于购买。点击购买才采用最新费率；已有开池证据始终恢复原费率和预留。 */
-  async configureOpeningBudget(input: { sessionId: string; feeRate?: bigint; arbitrationReserve?: bigint }): Promise<bigint> {
+  async configureOpeningBudget(input: { sessionId: string; feeRate?: bigint }): Promise<bigint> {
     let reserve = 0n;
     await this.serial(input.sessionId, async () => {
       const configuration = await this.deps.sessions.getEvidence(input.sessionId, "opening-configuration");
@@ -204,7 +202,6 @@ export class BitfsBuyerProtocol {
           if (input.feeRate < 1n) throw new Error("开池费率必须为正数");
           this.deps.minerFeeRateSatoshisPerKilobyte = input.feeRate;
         }
-        if (input.arbitrationReserve !== undefined) this.deps.arbitrationReserveSatoshis = input.arbitrationReserve;
         const quote = acceptBuyerQuote(bitfsWorkflowFacts(this.deps.nowMs()), await this.requiredEvidence(input.sessionId, "kind1-quote"));
         const services = await this.deps.arbitrationServices?.();
         const arbiter = services
@@ -212,7 +209,7 @@ export class BitfsBuyerProtocol {
           : quote.terms.supportedArbiterPublicKeys[0];
         if (!arbiter) throw new Error("报价没有可用仲裁方");
         const minerFee = await bitfsPoolSettlementFee({ buyerPublicKey: this.deps.signer.publicKey(), sellerPublicKey: quote.sellerPublicKey, arbiterPublicKey: arbiter }, this.deps.minerFeeRateSatoshisPerKilobyte);
-        reserve = minerFee + (this.deps.arbitrationReserveSatoshis ?? 0n);
+        reserve = minerFee;
       }
       this.poolFeeReserves.set(input.sessionId, reserve);
     });
@@ -256,6 +253,7 @@ export class BitfsBuyerProtocol {
       this.deps.assertCurrentContext();
       const record = await this.requiredSession(input.sessionId);
       if (record.phase !== "funded" || record.pendingAuthorizationId) throw new Error("BitFS 当前池已有未决购买，不能创建另一份授权");
+      this.assertDownloadPlan(record);
       const quote = acceptBuyerQuote(bitfsWorkflowFacts(this.deps.nowMs()), input.quoteRaw);
       const seedHash = bytesToHex(quote.terms.seedHash);
       const contentHashes = input.contentIds.map(hexToBytes);
@@ -272,15 +270,16 @@ export class BitfsBuyerProtocol {
   /** Reconcile an exact opening approved by the seller before an interruption. */
   async recoverDispatchedOpening(sessionId: string, stream: BitfsBuyerStream): Promise<void> {
     await this.serial(sessionId, async () => {
+      const record = await this.requiredSession(sessionId);
       const savedKind4 = await this.deps.sessions.getEvidence(sessionId, "kind4-funding-delivery");
       if (savedKind4) {
         this.deps.assertCurrentContext();
         await stream.send(savedKind4);
+        this.assertDownloadPlan(record);
         await this.deps.onPoolUsable?.({ sessionId });
         return;
       }
       const savedKind3 = await this.requiredEvidence(sessionId, "kind3-opening-response");
-      const record = await this.requiredSession(sessionId);
       if (record.phase === "opening-presign" || record.phase === "funding-prepared") {
         await this.handleOpeningResponse(sessionId, 3, savedKind3, stream);
         return;
@@ -289,6 +288,7 @@ export class BitfsBuyerProtocol {
       if (!result.kind4) throw new Error("BitFS 开池交易仍待核对");
       this.deps.assertCurrentContext();
       await stream.send(result.kind4);
+      this.assertDownloadPlan(record);
       await this.deps.onPoolUsable?.({ sessionId });
     });
   }
@@ -398,7 +398,7 @@ export class BitfsBuyerProtocol {
     }
     const quote = inspectFileQuoteEvidence(await this.requiredEvidence(input.sessionId, "kind1-quote"));
     const totalBlocks = await this.totalBlocksForProgress(input.sessionId, bytesToHex(quote.terms.seedHash), quote.terms.fileSizeBytes);
-    const verifiedBlocks = await this.countStagedBlocks(input.sessionId);
+    const verifiedBlocks = await this.countCompletedBlocks();
     try {
       await this.prepareAndSendClose(input.sessionId, verifiedBlocks, totalBlocks ?? 0, input.stream);
     } catch (error) {
@@ -594,7 +594,7 @@ export class BitfsBuyerProtocol {
     const quote = inspectFileQuoteEvidence(quoteRaw);
     const blockCount = await this.totalBlocksForProgress(record.sessionId, bytesToHex(quote.terms.seedHash), quote.terms.fileSizeBytes);
     const opening = this.readOpeningAmount(record.sessionId);
-    const verifiedBlockCount = await this.countStagedBlocks(record.sessionId);
+    const verifiedBlockCount = await this.countCompletedBlocks();
     return this.snapshot(record.sessionId, phaseFor(record), opening, verifiedBlockCount, blockCount, null);
   }
 
@@ -612,6 +612,7 @@ export class BitfsBuyerProtocol {
   private async handleOpeningResponse(sessionId: string, _kind: WireKind, rawKind3: Uint8Array, stream: BitfsBuyerStream): Promise<void> {
     const record = await this.requiredSession(sessionId);
     if (!["opening-presign", "funding-prepared"].includes(record.phase)) return;
+    this.assertDownloadPlan(record);
     const quote = inspectFileQuoteEvidence(await this.requiredEvidence(sessionId, "kind1-quote"));
     const amount = this.readOpeningAmount(sessionId);
     const totalBlocks = await this.totalBlocksForProgress(sessionId, bytesToHex(quote.terms.seedHash), quote.terms.fileSizeBytes);
@@ -627,25 +628,10 @@ export class BitfsBuyerProtocol {
     }
     await stream.send(result.kind4);
     await this.deps.onPoolUsable?.({ sessionId });
-    if (record.evidence.includes("download-plan")) {
-      await this.continueFundedPool(sessionId, quote, stream);
-      return;
-    }
-    this.progress(sessionId, "requesting-seed", amount, 0, totalBlocks, "已发送资金证明，正在请求 Seed");
-    await this.prepareAndSendRequest({ sessionId, contentHashes: [quote.terms.seedHash.slice()], stream });
+    await this.continueSharedFundedPool(sessionId, quote, stream);
   }
 
-  /** 已有会话沿用原有逐池下载逻辑；新会话改走 Seed 级共享计划。 */
-  private async continueFundedPool(sessionId: string, quote: ReturnType<typeof acceptBuyerQuote>, stream: BitfsBuyerStream): Promise<void> {
-    const record = await this.requiredSession(sessionId);
-    if (record.evidence.includes("download-plan")) {
-      await this.continueSharedFundedPool(sessionId, quote, stream);
-      return;
-    }
-    await this.continueLegacyFundedPool(sessionId, quote, stream);
-  }
-
-  /** 新下载计划按预算为多个池分配不同 Block，并共用一份已付款 Seed。 */
+  /** 按预算为多个池分配不同 Block，并共用一份已付款 Seed。 */
   private async continueSharedFundedPool(sessionId: string, quote: ReturnType<typeof acceptBuyerQuote>, stream: BitfsBuyerStream): Promise<void> {
     if (this.deps.dispatchMode) return;
     const beforeActivation = await this.deps.downloadPlan.snapshot();
@@ -702,7 +688,7 @@ export class BitfsBuyerProtocol {
       await this.commitAndCloseSharedFile(sessionId, quote, allBlockHashes, latest.completedBlockCount, stream);
       return;
     }
-    // 当前策略只预留一个内容条目的仲裁费，每个授权只买一个 Block。
+    // 该下载路径每次授权领取一个 Block。
     // 卖方报价是上限，不是买方必须凑满的批次；Seed 已走独立授权。
     const nextHashes = await this.deps.downloadPlan.claimNextBlocks(sessionId, this.deps.selectionPriority, Math.min(quote.terms.maxBlocksPerBatch, 1));
     if ((await this.deps.downloadPlan.snapshot()).stopRequested) {
@@ -750,7 +736,7 @@ export class BitfsBuyerProtocol {
       if (record.phase === "funded") {
         await this.deps.sessions.update(input.sessionId, record.revision, { phase: "close-required" }, this.deps.nowMs());
       }
-      await this.prepareAndSendClose(input.sessionId, await this.countStagedBlocks(input.sessionId), totalBlocks ?? 0, input.stream);
+      await this.prepareAndSendClose(input.sessionId, await this.countCompletedBlocks(), totalBlocks ?? 0, input.stream);
     });
   }
 
@@ -774,7 +760,7 @@ export class BitfsBuyerProtocol {
     }
     if (record.phase !== "cancel-closing-pool" && record.phase !== "cancel-close-unknown") return;
     const totalBlocks = await this.totalBlocksForProgress(sessionId, bytesToHex(quote.terms.seedHash), quote.terms.fileSizeBytes);
-    const verifiedBlocks = await this.countStagedBlocks(sessionId);
+    const verifiedBlocks = await this.countCompletedBlocks();
     try {
       await this.prepareAndSendClose(sessionId, verifiedBlocks, totalBlocks ?? 0, stream);
     } catch (error) {
@@ -818,38 +804,6 @@ export class BitfsBuyerProtocol {
     this.deps.onDownloadPlanChanged?.();
   }
 
-  private async continueLegacyFundedPool(sessionId: string, quote: ReturnType<typeof acceptBuyerQuote>, stream: BitfsBuyerStream): Promise<void> {
-    const seedHashHex = bytesToHex(quote.terms.seedHash);
-    const seedBytes = await this.readStagedBytes(sessionId, "seed.bin");
-    if (!seedBytes) {
-      await this.prepareAndSendRequest({ sessionId, contentHashes: [quote.terms.seedHash.slice()], stream });
-      return;
-    }
-    const blockHashes = await this.getAllBlockHashes(sessionId, seedHashHex);
-    let nextHash: string | undefined;
-    for (const hash of blockHashes) {
-      if (!(await this.readStagedBytes(sessionId, `blocks/${hash}.bin`))) {
-        nextHash = hash;
-        break;
-      }
-    }
-    if (!nextHash) {
-      let record = await this.requiredSession(sessionId);
-      record = await this.deps.sessions.update(sessionId, record.revision, { phase: "content-committing" }, this.deps.nowMs());
-      this.deps.assertCurrentContext();
-      await this.commitStagedFile(sessionId, seedHashHex, blockHashes);
-      record = await this.requiredSession(sessionId);
-      await this.deps.sessions.update(sessionId, record.revision, { phase: "close-required" }, this.deps.nowMs());
-      try { await this.deps.onContentCommitted?.(seedHashHex); } catch { /* 文件已提交；索引刷新不阻止关池。 */ }
-      await this.prepareAndSendClose(sessionId, blockHashes.length, blockHashes.length, stream);
-      return;
-    }
-    const completedBlocks = await this.countStagedBlocks(sessionId);
-    this.progress(sessionId, "requesting-blocks", this.readOpeningAmount(sessionId), completedBlocks, blockHashes.length,
-      `正在请求文件块 ${completedBlocks + 1}/${blockHashes.length}`);
-    await this.prepareAndSendRequest({ sessionId, contentHashes: [hexToBytes(nextHash)], seed: seedBytes, stream });
-  }
-
   private async handleContentDelivery(sessionId: string, _kind: WireKind, rawKind6: Uint8Array, stream: BitfsBuyerStream): Promise<void> {
     const contentReceivedAtMs = monotonicNowMs();
     let record = await this.requiredSession(sessionId);
@@ -880,6 +834,7 @@ export class BitfsBuyerProtocol {
       await stream.send(savedPayment);
       return;
     }
+    this.assertDownloadPlan(record);
     const rawKind5 = await this.requiredEvidence(sessionId, requestName);
     const quoteRaw = await readBitfsRequestQuote(this.deps.sessions, sessionId, authorizationId);
     const pool = await this.readCurrentPool(sessionId);
@@ -922,27 +877,22 @@ export class BitfsBuyerProtocol {
     record = await this.deps.sessions.putEvidence(sessionId, deliveryCommit.revision, paymentName, result.outbound.bytes(), this.deps.nowMs());
 
     const allBlockHashes = await this.getAllBlockHashes(sessionId, seedHashHex);
-    let completedBlockCount = await this.countStagedBlocks(sessionId);
-    const blockHashes = [...new Set(allBlockHashes)];
-    let fileReady = completedBlockCount === blockHashes.length;
+    const beforePayment = await this.countCompletedBlocks();
     this.deps.assertCurrentContext();
     await stream.send(result.outbound.bytes());
-    this.progress(sessionId, "payment-unknown", this.readOpeningAmount(sessionId), completedBlockCount, allBlockHashes.length, "已发送买方付款签名，继续池内递进");
-    record = (await this.deps.sessions.get(sessionId)) ?? record;
-    if (record.evidence.includes("download-plan")) {
-      const settlement = await this.completeSharedPayment({ sessionId, quote, summary: kind5Summary, pool });
-      if (this.deps.dispatchMode) {
-        const endedAt = contentReceivedAtMs;
-        const startedAt = deliveryElapsedMs !== undefined ? Math.max(1, endedAt - deliveryElapsedMs) : Math.max(1, endedAt - 1);
-        await this.deps.onDispatchedDelivery?.({
-          sessionId, contentIds: settlement.contentIds, accepted: settlement.contentIds,
-          paidSatoshis: settlement.paidSatoshis, acceptedBlockBytes: effectiveBlockBytes, startedAt, endedAt,
-        });
-      }
-      const downloadPlan = await this.deps.downloadPlan.snapshot();
-      completedBlockCount = downloadPlan.completedBlockCount;
-      fileReady = downloadPlan.totalBlockCount !== null && downloadPlan.completedBlockCount === downloadPlan.totalBlockCount;
+    this.progress(sessionId, "payment-unknown", this.readOpeningAmount(sessionId), beforePayment, allBlockHashes.length, "已发送买方付款签名，继续池内递进");
+    const settlement = await this.completeSharedPayment({ sessionId, quote, summary: kind5Summary, pool });
+    if (this.deps.dispatchMode) {
+      const endedAt = contentReceivedAtMs;
+      const startedAt = deliveryElapsedMs !== undefined ? Math.max(1, endedAt - deliveryElapsedMs) : Math.max(1, endedAt - 1);
+      await this.deps.onDispatchedDelivery?.({
+        sessionId, contentIds: settlement.contentIds, accepted: settlement.contentIds,
+        paidSatoshis: settlement.paidSatoshis, acceptedBlockBytes: effectiveBlockBytes, startedAt, endedAt,
+      });
     }
+    const downloadPlan = await this.deps.downloadPlan.snapshot();
+    const completedBlockCount = downloadPlan.completedBlockCount;
+    const fileReady = downloadPlan.totalBlockCount !== null && completedBlockCount === downloadPlan.totalBlockCount;
     this.contentRequestStartedAtMs.delete(sessionId);
     if (effectiveBlockBytes > 0 && deliveryElapsedMs !== undefined
       && Number.isSafeInteger(effectiveBlockBytes) && Number.isSafeInteger(deliveryElapsedMs)) {
@@ -974,7 +924,7 @@ export class BitfsBuyerProtocol {
       if (this.deps.dispatchMode) return;
       try {
         await this.prepareAndSendClose(sessionId, completedBlockCount, allBlockHashes.length, stream);
-        if (record.evidence.includes("download-plan")) this.deps.onDownloadPlanChanged?.();
+        this.deps.onDownloadPlanChanged?.();
       } catch (error) {
         const message = error instanceof Error ? error.message : "关池请求准备失败";
         this.progress(sessionId, "closing-pool", this.readOpeningAmount(sessionId), completedBlockCount, allBlockHashes.length, `文件已保存；关池尚未完成，费用池仍受保护：${message}`);
@@ -986,18 +936,7 @@ export class BitfsBuyerProtocol {
       pendingTxid: undefined,
       pendingAuthorizationId: undefined,
     }, this.deps.nowMs());
-    if (record.evidence.includes("download-plan")) {
-      await this.continueSharedFundedPool(sessionId, quote, stream);
-      return;
-    }
-    const delivered = new Set<string>();
-    for (const hash of blockHashes) {
-      if (await this.readStagedBytes(sessionId, `blocks/${hash}.bin`)) delivered.add(hash);
-    }
-    const nextHash = blockHashes.find((hash) => !delivered.has(hash));
-    if (!nextHash) throw new Error("BitFS 块进度与暂存内容不一致");
-    this.progress(sessionId, "requesting-blocks", this.readOpeningAmount(sessionId), delivered.size, allBlockHashes.length, `正在请求文件块 ${delivered.size + 1}/${blockHashes.length}`);
-    await this.prepareAndSendRequest({ sessionId, contentHashes: [hexToBytes(nextHash)], seed: seedStaged, stream });
+    await this.continueSharedFundedPool(sessionId, quote, stream);
   }
 
   private async prepareAndSendClose(sessionId: string, verifiedBlockCount: number, totalBlockCount: number, stream: BitfsBuyerStream): Promise<void> {
@@ -1094,7 +1033,7 @@ export class BitfsBuyerProtocol {
     }
     const quote = inspectFileQuoteEvidence(await this.requiredEvidence(sessionId, "kind1-quote"));
     const blockCount = await this.totalBlocksForProgress(sessionId, bytesToHex(quote.terms.seedHash), quote.terms.fileSizeBytes);
-    const verifiedBlockCount = await this.countStagedBlocks(sessionId);
+    const verifiedBlockCount = await this.countCompletedBlocks();
     this.deps.assertCurrentContext();
     const result = await this.deps.task.submitOrReconcilePoolRecovery(sessionId);
     this.deps.assertCurrentContext();
@@ -1295,14 +1234,8 @@ export class BitfsBuyerProtocol {
 
   private async stageBytes(sessionId: string, blockHashHex: string | undefined, bytes: Uint8Array): Promise<void> {
     const record = await this.requiredSession(sessionId);
-    if (this.deps.stageContent) {
-      await this.deps.stageContent(record, blockHashHex, bytes);
-      return;
-    }
     const relativePath = blockHashHex ? `blocks/${blockHashHex}.bin` : "seed.bin";
-    const path = record.evidence.includes("download-plan")
-      ? sharedStagingPath(record.seedHashHex, relativePath)
-      : `bitfs-staging/${assertSessionId(sessionId)}/${relativePath}`;
+    const path = sharedStagingPath(record.seedHashHex, relativePath);
     const prior = await this.deps.contentStore.get(path);
     if (prior) {
       if (!equal(prior.bytes, bytes)) throw new Error("BitFS 已验签暂存内容与重试字节冲突");
@@ -1317,27 +1250,13 @@ export class BitfsBuyerProtocol {
 
   private async readStagedBytes(sessionId: string, relativePath: string): Promise<Uint8Array | undefined> {
     const record = await this.requiredSession(sessionId);
-    const path = record.evidence.includes("download-plan")
-      ? sharedStagingPath(record.seedHashHex, relativePath)
-      : `bitfs-staging/${assertSessionId(sessionId)}/${relativePath}`;
+    const path = sharedStagingPath(record.seedHashHex, relativePath);
     const item = await this.deps.contentStore.get(path);
     return item?.bytes.slice();
   }
 
-  private async countStagedBlocks(sessionId: string): Promise<number> {
-    const record = await this.requiredSession(sessionId);
-    if (record.evidence.includes("download-plan")) {
-      return (await this.deps.downloadPlan.snapshot()).completedBlockCount;
-    }
-    const prefix = `bitfs-staging/${assertSessionId(sessionId)}/blocks/`;
-    let cursor: string | undefined;
-    let count = 0;
-    do {
-      const page = await this.deps.contentStore.list({ prefix, limit: 1000, ...(cursor === undefined ? {} : { cursor }) });
-      count += page.files.filter((file) => /^bitfs-staging\/[0-9a-z][0-9a-z._-]{0,127}\/blocks\/[0-9a-f]{64}\.bin$/u.test(file.path)).length;
-      cursor = page.nextCursor;
-    } while (cursor !== undefined);
-    return count;
+  private async countCompletedBlocks(): Promise<number> {
+    return (await this.deps.downloadPlan.snapshot()).completedBlockCount;
   }
 
   private async registerSharedPlanPool(sessionId: string, quote: ReturnType<typeof acceptBuyerQuote>, openingAmountSatoshis: string): Promise<void> {
@@ -1455,6 +1374,14 @@ export class BitfsBuyerProtocol {
     const record = await this.deps.sessions.get(assertSessionId(sessionId));
     if (!record || record.role !== "buyer") throw new Error("BitFS 买方会话不存在");
     return record;
+  }
+
+  private assertDownloadPlan(record: BitfsSessionRecord): void {
+    if (!record.evidence.includes("download-plan")) {
+      throw Object.assign(new Error("BitFS 工作区缺少下载计划，无法续下。原会话仍可用于资金核对和结算。"), {
+        code: "missing-download-plan",
+      });
+    }
   }
 
   private async requiredEvidence(sessionId: string, name: Parameters<BitfsSessionJournal["getEvidence"]>[1]): Promise<Uint8Array> {
