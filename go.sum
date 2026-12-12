@@ -16,12 +16,10 @@ github.com/bsv8/MasterSeed v1.1.0 h1:ew2FpSdf9cEMpvmAndYEnCd6XwLjiiw9wRxIGjIpwqY
 github.com/bsv8/MasterSeed v1.1.0/go.mod h1:ULMCjerY24hd1aSwb2FXrYrQmjE0xCdbQ1iCbQTIVME=
 github.com/bsv8/MultisigPool/v4 v4.0.0 h1:7r7MjHpo2R/73trH9XYlEg0NIn6nemKzcue3z4TlsZE=
 github.com/bsv8/MultisigPool/v4 v4.0.0/go.mod h1:gFkul5oin8jrYFfg6uTDocYl+6cZQgXYX/KCra0EHeg=
-github.com/bsv8/SatSubscriptionProtocol v0.3.0 h1:oGN0oLVSUjBzRu6VQOCzqrh/qW8IgRdpS5d4fJ7HBls=
-github.com/bsv8/SatSubscriptionProtocol v0.3.0/go.mod h1:l+RorrPP8crMcvfKuzAtsXjKOsycbwDLZhnE/MkU1/4=
+github.com/bsv8/SatSubscriptionProtocol v0.4.1 h1:RkDKCkrbVnmzU8YjCCfTDsBnpbSuel0wYx6dtNlrCTQ=
+github.com/bsv8/SatSubscriptionProtocol v0.4.1/go.mod h1:l+RorrPP8crMcvfKuzAtsXjKOsycbwDLZhnE/MkU1/4=
 github.com/bsv8/bitcoin-libp2p v0.3.2 h1:4cSGmB2hSNlzY903sRbxTe2w0DuG4UR5BnByhhk1c0s=
 github.com/bsv8/bitcoin-libp2p v0.3.2/go.mod h1:MqJ6OJVnBEPeBHZuZ5pWPGkUMG8QcBaYZAzYPSe4K0w=
-github.com/bsv8/keymaster.cc-download-scheduler v0.3.0 h1:VsK412bbThTn8JE7DDxJ2CoDWKbEWOsmKs/zUo4FIF8=
-github.com/bsv8/keymaster.cc-download-scheduler v0.3.0/go.mod h1:pKsznjt7kretRmV/RVu0V3LxqIsaZZWB60KILOgp4bs=
 github.com/bsv8/keymaster.cc-download-scheduler v0.4.1 h1:VegnLvnCRSgpIqNbb/FqNiLARJmWAkWngfy0JMGCaWo=
 github.com/bsv8/keymaster.cc-download-scheduler v0.4.1/go.mod h1:pKsznjt7kretRmV/RVu0V3LxqIsaZZWB60KILOgp4bs=
 github.com/bsv8/keymaster.cc-utxo-manager v0.7.0 h1:z/T1O51UglrytpSPtMjcsUl3VQ1NpklW+WsC3ERJz2M=

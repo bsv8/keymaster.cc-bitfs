@@ -63,8 +63,8 @@ importers:
         specifier: 1.1.0
         version: 1.1.0
       sat-subscription-protocol:
-        specifier: 0.3.0
-        version: 0.3.0
+        specifier: 0.4.1
+        version: 0.4.1
     devDependencies:
       '@types/node':
         specifier: 24.13.3
@@ -555,8 +555,8 @@ packages:
   sanitize-filename@1.6.5:
     resolution: {integrity: sha512-+dVApt46/oAFWRP0KBSnYNLRw1peY7o/b12tmpllPNFpjfwkPuZut1+DiKaD9zYx5r2SHwc+XMLSBaDiyUJw3g==}
 
-  sat-subscription-protocol@0.3.0:
-    resolution: {integrity: sha512-tjRA2+VomvmPtjyIf/prHxpFTJWmi235KYO505u6l+R5m3SaffJFEEzrH+NjwEIfPf2AQEJfLsZleDYgDGEysw==}
+  sat-subscription-protocol@0.4.1:
+    resolution: {integrity: sha512-0uGg/AE433UVxlY0gxEbJGXAvxuYJGja2aYIULKQeFQFKt4jMvuTIjK84p7KoMvh7FYn9F4Uuxwb/C6qvhsiFA==}
     engines: {node: '>=18'}
 
   supports-color@10.2.2:
@@ -1455,7 +1455,7 @@ snapshots:
     dependencies:
       truncate-utf8-bytes: 1.0.2
 
-  sat-subscription-protocol@0.3.0: {}
+  sat-subscription-protocol@0.4.1: {}
 
   supports-color@10.2.2: {}
 

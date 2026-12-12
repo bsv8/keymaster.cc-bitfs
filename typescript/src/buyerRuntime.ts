@@ -710,7 +710,7 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
     const adapter = await SchedulerAdapter.open({
       store: createSchedulerSnapshotStore({ store: journal, ownerPublicKeyHex: task.identity.owner, network: task.identity.network, taskId: started.taskId }),
       clock, seedHash: task.seed,
-      scheduler: sharedDownloadScheduler(`${task.identity.owner}|${task.identity.network}`, { ...task.settings, schedulerRequestTimeoutMs: 5_000 }),
+      scheduler: sharedDownloadScheduler(`${task.identity.owner}|${task.identity.network}`, task.settings),
     }).catch(error => {
       traceBitfs("buyer.scheduler.open.failed", () => ({
         seedHashHex: task.seed, runId: task.runId, taskId: started.taskId, error,
