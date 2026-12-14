@@ -6,7 +6,7 @@ import type { Config } from "keymaster-trade-scheduler";
 export interface SchedulerHostSettings {
   /** 系统缺省块价（聪）：内核 `maxBlockPrice`，任务手动价格杆的自动值。 */
   maxFullBlockPriceSatoshis: string;
-  /** 一个费用池 = 一批 = 一次请求的块数上限。 */
+  /** 静态文件费用池规划块数。 */
   poolBlocks: number;
   /** 任务内总席位（基础席位 + 浮动位）。 */
   schedulerTotalSeats: number;

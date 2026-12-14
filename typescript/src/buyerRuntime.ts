@@ -623,6 +623,10 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
         await runtime.adapter.settle(command.commandId);
         continue;
       }
+      if (command.type === "download" && pool.requestId !== command.requestId) {
+        await runtime.adapter.settle(command.commandId);
+        continue;
+      }
       if (command.type !== "open") {
         if (command.type === "close") {
           const sessionId = await readSchedulerPoolSessionId(journalSessions, runtime.id, pool);
@@ -774,7 +778,11 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
         if (!quoteRaw) throw new Error("本次报价缺失");
         link.requestProgress = { id: command.requestId, start: link.bytesIn ?? 0, sent: 0 };
         if (!await protocol.replayDispatchedRequest({ sessionId, stream: stream(task, link) })) {
-          await protocol.dispatchRequest({ sessionId, quoteRaw, contentIds: command.contentIds, maxPayment: command.maxPayment, stream: stream(task, link) });
+          const limit = command.quote.maxBlocks;
+          const contentIds = command.contentIds.slice(0, limit);
+          const maxPayment = contentIds.reduce((sum, id) => sum + BigInt(command.prices[id]!), 0n);
+          if (maxPayment > BigInt(command.maxPayment)) throw new Error("本批付款超过费用池分配金额");
+          await protocol.dispatchRequest({ sessionId, quoteRaw, contentIds, maxPayment: maxPayment.toString(), stream: stream(task, link) });
         }
       },
       drainPool: async command => { await adapter.settle(command.commandId); },

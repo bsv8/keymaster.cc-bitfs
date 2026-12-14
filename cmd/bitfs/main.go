@@ -298,6 +298,10 @@ func (r *runtime) get(ctx context.Context, stop <-chan struct{}, seed string, re
 	}); err != nil {
 		return err
 	}
+	poolBlocks := int64(10)
+	if r.Network == "main" {
+		poolBlocks = 30
+	}
 	result, err := download.Run(ctx, download.Options{
 		SeedHash: seed, Store: work, Output: assembler, Lock: lockWorkspace, Stop: stop, RequireExisting: resume,
 		Arbitration: r.arbiters,
@@ -323,7 +327,7 @@ func (r *runtime) get(ctx context.Context, stop <-chan struct{}, seed string, re
 			_, err := publisher.PublishDemand(ctx, seed, discovery.MaxDemandLifetime)
 			return err
 		},
-		Config: scheduler.Config{MaxBlockPrice: r.MaxBlockPrice, SeatsPerSeller: r.SeatsPerSeller},
+		Config: scheduler.Config{PoolBlocks: poolBlocks, MaxBlockPrice: r.MaxBlockPrice, SeatsPerSeller: r.SeatsPerSeller},
 		OnView: func(view scheduler.View) {
 			if err := json.NewEncoder(os.Stdout).Encode(map[string]any{
 				"state": view.Execution, "funds": view.Funds, "completed": view.Completed, "total": view.Total,
@@ -416,8 +420,13 @@ func (r *runtime) serve(ctx context.Context, stop <-chan struct{}) error {
 		}
 		arbiters = append(arbiters, key)
 	}
+	maxBlocks := uint64(2)
+	if r.Network == "main" {
+		maxBlocks = 5
+	}
 	service := &seller.Seller{
-		Sessions: sessions, Catalog: catalogAdapter{index}, Pricing: prices, RootID: "standalone",
+		MaxBlocksPerBatch: maxBlocks,
+		Sessions:          sessions, Catalog: catalogAdapter{index}, Pricing: prices, RootID: "standalone",
 		Signer: r.signer, Facts: facts, Arbiters: arbiters, Arbitration: r.arbiters,
 
 		SubmitClose: r.submitClose,

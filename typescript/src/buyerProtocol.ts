@@ -9,6 +9,7 @@ import {
   completeBuyerOpening,
   inspectBuyerContentRequest,
   inspectBuyerPool,
+  inspectPoolArtifactReference,
   parse,
   prepareBuyerCloseArtifact,
   prepareBuyerContentRequest,
@@ -174,11 +175,6 @@ export class BitfsBuyerProtocol {
     paymentIds: Set<string>;
     legacyCount: number;
   }>();
-  private readonly deliveryLookupCache = new Map<string, {
-    seenNames: Set<string>;
-    authorizationByDigest: Map<string, string>;
-  }>();
-
   constructor(private readonly deps: BitfsBuyerProtocolDeps) {}
 
   /** 报价连接可以早于购买。点击购买才采用最新费率；已有开池证据始终恢复原费率和预留。 */
@@ -809,10 +805,13 @@ export class BitfsBuyerProtocol {
   private async handleContentDelivery(sessionId: string, _kind: WireKind, rawKind6: Uint8Array, stream: BitfsBuyerStream): Promise<void> {
     const contentReceivedAtMs = monotonicNowMs();
     let record = await this.requiredSession(sessionId);
-    const priorAuthorizationId = await this.findSavedDeliveryAuthorization(record, rawKind6);
-    if (priorAuthorizationId) {
+    // The reference only locates evidence. Replay requires an exact byte match.
+    const reference = inspectPoolArtifactReference(rawKind6).paymentAuthorizationID;
+    if (!reference) throw new Error("Kind 6 缺少付款授权编号");
+    const priorAuthorizationId = bytesToHex(reference);
+    if (record.evidence.includes(`kind6-content-delivery-${priorAuthorizationId}`)) {
       const priorRaw = await this.requiredEvidence(sessionId, `kind6-content-delivery-${priorAuthorizationId}`);
-      if (!equal(priorRaw, rawKind6)) throw new Error("BitFS Kind 6 摘要与已保存交付不一致");
+      if (!equal(priorRaw, rawKind6)) throw new Error("BitFS Kind 6 与已保存交付不一致");
       const priorPayment = await this.deps.sessions.getEvidence(sessionId, `kind7-payment-update-${priorAuthorizationId}`);
       if (priorPayment) {
         await stream.send(priorPayment);
@@ -1156,25 +1155,6 @@ export class BitfsBuyerProtocol {
     return state;
   }
 
-  private async findSavedDeliveryAuthorization(record: BitfsSessionRecord, rawKind6: Uint8Array): Promise<string | undefined> {
-    let lookup = this.deliveryLookupCache.get(record.sessionId);
-    if (!lookup) {
-      lookup = { seenNames: new Set(), authorizationByDigest: new Map() };
-      this.deliveryLookupCache.set(record.sessionId, lookup);
-    }
-    for (const name of record.evidence) {
-      if (!name.startsWith("kind6-content-delivery-") || lookup.seenNames.has(name)) continue;
-      const saved = await this.requiredEvidence(record.sessionId, name);
-      const authorizationId = name.slice("kind6-content-delivery-".length);
-      const digest = await bitfsFrameDigest(saved);
-      const prior = lookup.authorizationByDigest.get(digest);
-      if (prior && prior !== authorizationId) throw new Error("BitFS 买方交付日志包含摘要冲突");
-      lookup.authorizationByDigest.set(digest, authorizationId);
-      lookup.seenNames.add(name);
-    }
-    return lookup.authorizationByDigest.get(await bitfsFrameDigest(rawKind6));
-  }
-
   private async readCurrentPool(sessionId: string, excludeAuthorizationId?: string): Promise<BuyerPoolEvidence> {
     return (await this.readCurrentPoolState(sessionId, excludeAuthorizationId)).pool;
   }
@@ -1483,10 +1463,6 @@ function parseSatoshiAmount(value: string): bigint {
   return BigInt(value);
 }
 function equal(left: Uint8Array, right: Uint8Array): boolean { return left.byteLength === right.byteLength && left.every((byte, index) => byte === right[index]); }
-async function bitfsFrameDigest(bytes: Uint8Array): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", bytes.slice().buffer as ArrayBuffer);
-  return bytesToHex(new Uint8Array(digest));
-}
 function monotonicNowMs(): number {
   const performanceNow = globalThis.performance?.now();
   return typeof performanceNow === "number" && Number.isFinite(performanceNow) ? performanceNow : Date.now();

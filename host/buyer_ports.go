@@ -347,6 +347,13 @@ func (p *BuyerPorts) openFailed(command scheduler.Command, released bool, reason
 // re-emits the delivery fact, and a payment-update send failure never turns a
 // paid round into a safe-to-retry purchase.
 func (p *BuyerPorts) DispatchDownload(ctx context.Context, command scheduler.Command) error {
+	if command.Quote == nil || command.Quote.MaxBlocks < 1 {
+		return errors.New("host: missing batch limit")
+	}
+	limit := command.Quote.MaxBlocks
+	if int64(len(command.ContentIDs)) > limit {
+		command.ContentIDs = command.ContentIDs[:limit]
+	}
 	if err := p.validate(); err != nil {
 		return err
 	}

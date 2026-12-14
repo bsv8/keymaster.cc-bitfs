@@ -63,7 +63,7 @@ async function get(config: Config, key: Uint8Array, wallet: Wallet, host: Libp2p
   let demandId: string | undefined;
   const buyer = createBitfsBuyer({
     identity: () => ({ owner: wallet.owner, network: config.Network, generation: 1 }),
-    settings: async () => ({ ...SCHEDULER_HOST_DEFAULTS, maxFullBlockPriceSatoshis: config.MaxBlockPrice,
+    settings: async () => ({ ...SCHEDULER_HOST_DEFAULTS, poolBlocks: config.Network === "main" ? 30 : 10, maxFullBlockPriceSatoshis: config.MaxBlockPrice,
       buyerAutoPurchaseEnabled: true, maxConcurrentDownloads: 1, refundDelayBlocks: 5, schedulerSeatsPerSeller: config.SeatsPerSeller }),
     signer: wallet.signer, content, journal, lifecycle: lifecycle.signal, tryLock: lock,
     publishDemand: async (seedHashHex, signal, prepared) => {
@@ -188,7 +188,7 @@ async function serve(config: Config, wallet: Wallet, host: Libp2p,
       signer: wallet.signer, journal: createBitfsJournal(journal), sessions, nowMs,
       findContent: async hash => catalog.find(hash), selectTransport: routes,
       settings: () => ({ seedPriceSatoshis: config.SeedPrice,
-        fullBlockPriceSatoshis: config.BlockPrice, maxBlocksPerBatch: 64, quoteLifetimeSeconds: 300,
+        fullBlockPriceSatoshis: config.BlockPrice, maxBlocksPerBatch: config.Network === "main" ? 5 : 2, quoteLifetimeSeconds: 300,
         supportedArbiterPublicKeys: config.Arbiters.map(item => item.publicKeyHex) }),
     },
       peerIdForKey,
