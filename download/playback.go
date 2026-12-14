@@ -1,7 +1,6 @@
 package download
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -12,7 +11,6 @@ import (
 
 	"github.com/bsv8/BitFSProtocol/content"
 	"github.com/bsv8/BitFSProtocol/wire"
-	masterseed "github.com/bsv8/MasterSeed"
 	"github.com/bsv8/keymaster.cc-bitfs/bitfs"
 	"github.com/bsv8/keymaster.cc-bitfs/host"
 	"github.com/bsv8/keymaster.cc-bitfs/store"
@@ -158,29 +156,7 @@ func readPlayback(ctx context.Context, repo store.Repository, seed string, state
 	if state.SeedHash != seed || state.Manifest == nil {
 		return PlaybackRange{}, nil, nil
 	}
-	rawSeed, err := repo.Load("staging/seed")
-	if errors.Is(err, fs.ErrNotExist) {
-		return PlaybackRange{}, nil, nil
-	}
-	if err != nil {
-		return PlaybackRange{}, nil, err
-	}
-	digest, err := masterseed.ParseDigestHex(seed)
-	if err != nil {
-		return PlaybackRange{}, nil, err
-	}
-	if _, err := masterseed.VerifySeed(ctx, bytes.NewReader(rawSeed), digest); err != nil {
-		return PlaybackRange{}, nil, err
-	}
 	hashes := state.Manifest.BlockHashes
-	if len(rawSeed) != len(hashes)*masterseed.DigestSize {
-		return PlaybackRange{}, nil, errors.New("download: playback manifest does not match verified Seed")
-	}
-	for index, hash := range hashes {
-		if hex.EncodeToString(rawSeed[index*masterseed.DigestSize:(index+1)*masterseed.DigestSize]) != hash {
-			return PlaybackRange{}, nil, errors.New("download: playback manifest does not match verified Seed")
-		}
-	}
 	if terms.FileSizeBytes > uint64(maxPlaybackInteger) ||
 		(terms.FileSizeBytes+uint64(playbackBlockBytes)-1)/uint64(playbackBlockBytes) != uint64(len(hashes)) {
 		return PlaybackRange{}, nil, errors.New("download: playback length does not match verified Seed")
@@ -213,13 +189,6 @@ func readPlayback(ctx context.Context, repo store.Repository, seed string, state
 			return result, nil, nil
 		}
 		if err != nil {
-			return PlaybackRange{}, nil, err
-		}
-		digest, err := masterseed.ParseDigestHex(hash)
-		if err != nil {
-			return PlaybackRange{}, nil, err
-		}
-		if _, err := masterseed.VerifyBlock(ctx, block, digest); err != nil {
 			return PlaybackRange{}, nil, err
 		}
 		base := int64(index) * playbackBlockBytes

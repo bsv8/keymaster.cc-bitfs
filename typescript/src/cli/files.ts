@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { link, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { BLOCK_SIZE, createSeed, Digest, verifyBlock } from "masterseed";
+import { BLOCK_SIZE, createSeed } from "masterseed";
 import type { BitfsVerifiedDownload } from "../buyerProtocol.js";
 import type { BitfsSellerContent, BitfsStore } from "../ports.js";
 
@@ -26,8 +26,15 @@ export function directoryStore(root: string): BitfsStore {
   }
   async function get(name: string) {
     try {
-      const bytes = await readFile(path(name));
-      return { bytes, revision: createHash("sha256").update(bytes).digest("hex") };
+      // 原子替换的文件按同一描述符取得版本和字节，读取不再散列正文。
+      const file = await open(path(name), "r");
+      try {
+        const meta = await file.stat({ bigint: true });
+        const bytes = await file.readFile();
+        return { bytes, revision: [meta.dev, meta.ino, meta.ctimeNs, meta.size].join("-") };
+      } finally {
+        await file.close();
+      }
     } catch (error) {
       if (isMissing(error)) return undefined;
       throw error;
@@ -162,7 +169,6 @@ export async function indexDirectory(directory: string) {
           const block = Buffer.alloc(Math.min(BLOCK_SIZE, entry.size - offset));
           const { bytesRead } = await file.read(block, 0, block.length, offset);
           if (bytesRead !== block.length) throw new Error("Seller file changed after indexing");
-          verifyBlock(block, Digest.fromHex(hash));
           blocks.set(hash, block);
         }
         return blocks;
@@ -186,7 +192,6 @@ export async function publishDownload(directory: string, content: BitfsVerifiedD
     try {
       for (const hash of content.blockHashes) {
         const block = await content.readBlock(hash);
-        verifyBlock(block, Digest.fromHex(hash));
         await handle.writeFile(block);
       }
     } finally {

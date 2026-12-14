@@ -1,6 +1,5 @@
 import { hexToBytes } from "bitcoin-libp2p/identity";
 import { parse, type Signer } from "bitfs-protocol";
-import { Digest, verifyBlock } from "masterseed";
 import type { Command, Payload, State, View } from "keymaster-trade-scheduler";
 import { acceptBitfsBuyerQuote, type BitfsBuyerQuoteView } from "./buyerTask.js";
 import { createBitfsBuyerDownloadPlan } from "./buyerDownloadPlan.js";
@@ -306,7 +305,6 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
         if (!verifiedHashes.has(hash)) throw new Error("BitFS Block 不在已验收 Seed 中");
         const block = await content.get(`bitfs-staging/by-seed/${task.seed}/blocks/${hash}.bin`, { signal: task.controller.signal });
         if (!block) throw new Error("BitFS 下载缺少已验收 Block");
-        verifyBlock(block.bytes, Digest.fromHex(hash));
         return block.bytes;
       },
     }, task.controller.signal);
@@ -1014,7 +1012,6 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
         const hash = hashes[index]!;
         const block = await content.get(`bitfs-staging/by-seed/${seed}/blocks/${hash}.bin`, { signal });
         if (!block) return meta;
-        verifyBlock(block.bytes, Digest.fromHex(hash));
         const base = index * PLAYBACK_BLOCK_BYTES;
         if (block.bytes.length !== Math.min(PLAYBACK_BLOCK_BYTES, fileSizeBytes - base)) {
           throw new Error("BitFS 播放 Block 长度无效");

@@ -4,7 +4,6 @@ package catalog
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -521,10 +520,6 @@ func (c *Catalog) ReadBlock(ctx context.Context, entry *Entry, hash []byte) ([]b
 		buffer := make([]byte, size)
 		if _, err := file.ReadAt(buffer, int64(index)*masterseed.BlockSize); err != nil {
 			return nil, err
-		}
-		actual := sha256.Sum256(buffer)
-		if !bytes.Equal(actual[:], hash) {
-			return nil, errors.New("catalog: block content does not match requested hash")
 		}
 		return buffer, nil
 	}

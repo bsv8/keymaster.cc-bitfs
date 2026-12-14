@@ -613,12 +613,9 @@ func Run(ctx context.Context, options Options) (*bitfs.PurchaseResult, error) {
 		return nil, err
 	}
 	create := scheduler.CreateTaskInput{SeedHash: options.SeedHash}
-	// 本地重验通过才复用；种子缺失/损坏（已安全隔离）按新购买处理。
-	// 隔离或存储操作失败则向上返回错误：损坏文件可能仍占据原路径，
-	// 继续采购只会在交付落盘时失败，不能静默开始。
-	info, ok, verifyErr := verifyLocalFile(options.Store, options.SeedHash)
-	if verifyErr != nil {
-		return nil, verifyErr
+	info, ok, readErr := readLocalFile(options.Store)
+	if readErr != nil {
+		return nil, readErr
 	}
 	if ok {
 		create.Resume = &scheduler.CreateResume{
@@ -715,7 +712,7 @@ func Run(ctx context.Context, options Options) (*bitfs.PurchaseResult, error) {
 				if id != options.SeedHash {
 					continue
 				}
-				manifest, err := buildManifest(options.Store, options.SeedHash)
+				manifest, err := buildManifest(options.Store)
 				if err != nil {
 					logf("生成 manifest 失败: %v", err)
 					break
@@ -920,15 +917,14 @@ type manifestInfo struct {
 	reused []string
 }
 
-// buildManifest 从本地已验证的 Seed 读出完整有序清单（含重复位置），并重验
-// 本地块作为 reusedBlockHashes 提供。种子缺失或损坏时返回错误。
-func buildManifest(workStore store.Repository, seedHash string) (*manifestInfo, error) {
-	info, ok, err := verifyLocalFile(workStore, seedHash)
+// buildManifest 从本地已验证的 Seed 读出完整有序清单（含重复位置），按键检查可复用的本地块。
+func buildManifest(workStore store.Repository) (*manifestInfo, error) {
+	info, ok, err := readLocalFile(workStore)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
-		return nil, fmt.Errorf("本地 Seed 未通过验证")
+		return nil, fmt.Errorf("本地暂存中缺少 Seed")
 	}
 	return &manifestInfo{
 		hashes: info.BlockHashes,

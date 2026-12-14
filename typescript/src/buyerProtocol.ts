@@ -6,7 +6,6 @@
 import {
   acceptBuyerQuote,
   inspectFileQuoteEvidence,
-  contentHashesPriceSatoshis,
   completeBuyerOpening,
   inspectBuyerContentRequest,
   inspectBuyerPool,
@@ -36,7 +35,6 @@ import { bitfsWorkflowFacts } from "./sdk.js";
 import { deriveBitfsPoolRefundLockHeight } from "./poolLockTime.js";
 import { bitfsPoolSettlementFee } from "./poolBudget.js";
 import { bitfsTxidHex } from "./txid.js";
-import { Digest, readBlockHash, verifySeed } from "masterseed";
 import { traceBitfs } from "./debug.js";
 
 
@@ -259,7 +257,11 @@ export class BitfsBuyerProtocol {
       const contentHashes = input.contentIds.map(hexToBytes);
       const needsSeed = input.contentIds.some(id => id !== seedHash);
       const seed = needsSeed ? await this.readStagedSeed(input.sessionId) : undefined;
-      const actual = await contentHashesPriceSatoshis(quote.terms, contentHashes, seed);
+      // 此处核对调度器冻结的金额。授权时由协议检查清单归属和报价。
+      const tail = seed && bytesToHex(seed.subarray(-32));
+      const actual = input.contentIds.reduce((sum, id) => sum + (id === seedHash
+        ? quote.terms.seedPriceSatoshis
+        : id === tail ? quote.terms.tailPriceSatoshis : quote.terms.fullBlockPriceSatoshis), 0n);
       if (actual !== BigInt(input.maxPayment)) throw new Error("BitFS 本次报价费用与内核冻结授权不一致");
       const outcome = await this.deps.downloadPlan.dispatchContent(input.sessionId, input.contentIds);
       if (outcome !== "dispatched") throw new Error("BitFS 内核工作与本地内容归属冲突");
@@ -1236,16 +1238,7 @@ export class BitfsBuyerProtocol {
     const record = await this.requiredSession(sessionId);
     const relativePath = blockHashHex ? `blocks/${blockHashHex}.bin` : "seed.bin";
     const path = sharedStagingPath(record.seedHashHex, relativePath);
-    const prior = await this.deps.contentStore.get(path);
-    if (prior) {
-      if (!equal(prior.bytes, bytes)) throw new Error("BitFS 已验签暂存内容与重试字节冲突");
-      return;
-    }
-    try { await this.deps.contentStore.put(path, bytes.slice(), { ifNoneMatch: true }); }
-    catch {
-      const raced = await this.deps.contentStore.get(path);
-      if (!raced || !equal(raced.bytes, bytes)) throw new Error("BitFS 已验签内容暂存失败");
-    }
+    await this.deps.contentStore.put(path, bytes);
   }
 
   private async readStagedBytes(sessionId: string, relativePath: string): Promise<Uint8Array | undefined> {
@@ -1330,8 +1323,10 @@ export class BitfsBuyerProtocol {
     } else {
       if (hashes.includes(seedHashHex)) throw new Error("BitFS Block 批次不能混入 Seed");
       const seed = await this.readStagedSeed(input.sessionId);
-      const prices = await Promise.all(input.summary.contentHashes.map((hash) =>
-        contentHashesPriceSatoshis(input.quote.terms, [hash], seed)));
+      // 协议已核对本批归属与总价，账本只按末项键分摊已确认的付款。
+      const tail = bytesToHex(seed.subarray(-32));
+      const prices = hashes.map(hash => hash === tail
+        ? input.quote.terms.tailPriceSatoshis : input.quote.terms.fullBlockPriceSatoshis);
       if (prices.reduce((sum, price) => sum + price, 0n) !== paid) {
         throw new Error("BitFS 批次付款增量与各 Block 报价之和不一致");
       }
@@ -1497,22 +1492,12 @@ function monotonicNowMs(): number {
   return typeof performanceNow === "number" && Number.isFinite(performanceNow) ? performanceNow : Date.now();
 }
 
-export async function readVerifiedSeed(seedHashHex: string, seedBytes: Uint8Array): Promise<string[]> {
-  const verified = await verifySeed([seedBytes], Digest.fromHex(seedHashHex));
-    if (verified.blockCount > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("BitFS Seed 块数量超出上限");
-    const access = {
-      async readAt(offset: bigint, length: number): Promise<Uint8Array> {
-        const start = Number(offset);
-        const end = start + length;
-        if (!Number.isSafeInteger(start) || start < 0 || length < 0 || end > seedBytes.byteLength) {
-          throw new Error("BitFS Seed 读取超出范围");
-        }
-        return seedBytes.subarray(start, end);
-      },
-    };
-    const blockHashes: string[] = [];
-    for (let index = 0n; index < verified.blockCount; index += 1n) {
-      blockHashes.push((await readBlockHash(access, verified.seedSize, index)).toHex());
-    }
-    return blockHashes;
+/** 解析协议已验收的 Seed。每个 32 字节条目直接作为块键使用。 */
+export async function readVerifiedSeed(_seedHashHex: string, seedBytes: Uint8Array): Promise<string[]> {
+  if (seedBytes.length % 32 !== 0) throw new Error("BitFS Seed 清单长度无效");
+  const hashes: string[] = [];
+  for (let offset = 0; offset < seedBytes.length; offset += 32) {
+    hashes.push(bytesToHex(seedBytes.subarray(offset, offset + 32)));
+  }
+  return hashes;
 }

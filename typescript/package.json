@@ -1,7 +1,7 @@
 {
   "name": "keymaster-bitfs",
   "packageManager": "pnpm@11.5.1",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "type": "module",
   "exports": {
     ".": {
@@ -27,7 +27,7 @@
     "@libp2p/websockets": "10.1.25",
     "@multiformats/multiaddr": "13.0.3",
     "bitcoin-libp2p": "0.3.2",
-    "bitfs-protocol": "0.7.0",
+    "bitfs-protocol": "0.7.1",
     "bsv8-channel-protocol": "0.6.0",
     "cborg": "5.1.6",
     "keymaster-trade-scheduler": "0.4.1",

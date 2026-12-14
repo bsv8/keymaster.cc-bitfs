@@ -9,7 +9,6 @@ package bitfs
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -333,11 +332,11 @@ func (t *BuyerTask) stageDelivery(state *PoolState, authorization *content.Payme
 	}
 	for index, hash := range hashes {
 		encoded := hex.EncodeToString(hash)
-		if err := t.Store.SaveExact("staging/"+encoded, payloads[index]); err != nil {
+		if err := t.Store.Save("staging/"+encoded, payloads[index]); err != nil {
 			return err
 		}
 		if state.Meta.SeedHashHex != "" && encoded == state.Meta.SeedHashHex {
-			if err := t.Store.SaveExact("staging/seed", payloads[index]); err != nil {
+			if err := t.Store.Save("staging/seed", payloads[index]); err != nil {
 				return err
 			}
 		}
@@ -556,10 +555,6 @@ func (t *BuyerTask) validateDeliveryBundle(state *PoolState, authorizationID str
 		return nil, nil, errors.New("bitfs: delivery bundle payload count disagrees with kind5")
 	}
 	for index, payload := range payloads {
-		digest := sha256.Sum256(payload)
-		if !bytes.Equal(digest[:], hashes[index]) {
-			return nil, nil, fmt.Errorf("bitfs: delivery bundle payload %d does not hash to its kind5 entry", index)
-		}
 		if !bytes.Equal(payload, bundle.Payloads[index]) {
 			return nil, nil, fmt.Errorf("bitfs: delivery bundle payload %d differs from kind6", index)
 		}

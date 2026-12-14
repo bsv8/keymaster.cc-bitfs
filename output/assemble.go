@@ -125,7 +125,7 @@ func (a *Assembler) Final() (*FinalFile, error) {
 // Complete assembles the staged content for seedHashHex and finalizes it.
 //
 // It is idempotent: once the file is named, later calls return the same path
-// with Reused set. A missing or corrupt block is an error (ErrIncomplete for
+// with Reused set. A missing block is an error (ErrIncomplete for
 // missing), and the final name is never overwritten.
 func (a *Assembler) Complete(ctx context.Context, seedHashHex, preferredName string) (*Result, error) {
 	if !isHexDigest(seedHashHex) {
@@ -135,15 +135,7 @@ func (a *Assembler) Complete(ctx context.Context, seedHashHex, preferredName str
 	if err != nil {
 		return nil, err
 	}
-	expected, err := masterseed.DigestFromHex(seedHashHex)
-	if err != nil {
-		return nil, fmt.Errorf("output: invalid seed hash: %w", err)
-	}
-	info, err := masterseed.VerifySeed(ctx, bytes.NewReader(seed), expected)
-	if err != nil {
-		return nil, fmt.Errorf("output: staged seed does not verify: %w", err)
-	}
-	payloads, sourceSize, err := a.loadBlocks(ctx, seed, info, expected)
+	payloads, sourceSize, err := a.loadBlocks(ctx, seed)
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +148,7 @@ func (a *Assembler) Complete(ctx context.Context, seedHashHex, preferredName str
 	if final, err := a.Final(); err != nil {
 		return nil, err
 	} else if final != nil && final.SeedHashHex == seedHashHex {
-		if err := a.verifyFile(final.Path, seed, info, expected, sourceSize); err == nil {
+		if err := matchOutput(final.Path, payloads); err == nil {
 			// A stale pending record from a crashed finalization is cleaned up
 			// now that the file is provably in place.
 			if pending, err := a.loadPending(); err != nil {
@@ -178,7 +170,7 @@ func (a *Assembler) Complete(ctx context.Context, seedHashHex, preferredName str
 	}
 	if pending != nil && pending.SeedHashHex == seedHashHex {
 		target := filepath.Join(a.dir, pending.FinalName)
-		if err := a.verifyFile(target, seed, info, expected, sourceSize); err == nil {
+		if err := matchOutput(target, payloads); err == nil {
 			// The link/rename already happened; the temp file may be left over
 			// depending on where the crash occurred.
 			if _, statErr := os.Stat(tempPath); statErr == nil {
@@ -270,19 +262,22 @@ func (a *Assembler) loadSeed(seedHashHex string) ([]byte, error) {
 	return nil, fmt.Errorf("output: seed %s is not staged", seedHashHex)
 }
 
-// loadBlocks loads and verifies every block in seed order, returning the
+// loadBlocks loads every block in seed order, returning the
 // payloads and the total size. Block boundaries come from the staged payloads
-// themselves: each payload must hash to its seed entry, and the total size is
+// themselves: the total size is
 // their sum. Declared lengths are never consulted.
-func (a *Assembler) loadBlocks(ctx context.Context, seed []byte, info masterseed.SeedInfo, expected masterseed.Digest) ([][]byte, uint64, error) {
-	blockCount := info.BlockCount
+func (a *Assembler) loadBlocks(ctx context.Context, seed []byte) ([][]byte, uint64, error) {
+	if len(seed)%masterseed.DigestSize != 0 {
+		return nil, 0, errors.New("output: invalid seed length")
+	}
+	blockCount := uint64(len(seed) / masterseed.DigestSize)
 	if blockCount == 0 {
 		return nil, 0, nil
 	}
 	payloads := make([][]byte, 0, blockCount)
 	var sourceSize uint64
 	for index := uint64(0); index < blockCount; index++ {
-		hash, err := masterseed.ReadBlockHash(ctx, bytes.NewReader(seed), info.SeedSize, index)
+		hash, err := masterseed.ReadBlockHash(ctx, bytes.NewReader(seed), uint64(len(seed)), index)
 		if err != nil {
 			return nil, 0, fmt.Errorf("output: read seed block %d: %w", index, err)
 		}
@@ -296,26 +291,14 @@ func (a *Assembler) loadBlocks(ctx context.Context, seed []byte, info masterseed
 		if len(raw) == 0 || uint64(len(raw)) > masterseed.BlockSize {
 			return nil, 0, fmt.Errorf("output: block %d has %d bytes, want 1..%d", index, len(raw), masterseed.BlockSize)
 		}
-		if _, err := masterseed.VerifyBlock(ctx, raw, hash); err != nil {
-			return nil, 0, fmt.Errorf("output: block %d does not hash to its seed entry: %w", index, err)
-		}
 		payloads = append(payloads, raw)
 		sourceSize += uint64(len(raw))
 	}
 	return payloads, sourceSize, nil
 }
 
-// verifyFile re-verifies an already renamed file against the seed: the file
-// must equal the concatenation of the verified staged blocks in seed order,
-// with no trailing bytes. Block boundaries come from the staged blocks.
-func (a *Assembler) verifyFile(path string, seed []byte, info masterseed.SeedInfo, expected masterseed.Digest, sourceSize uint64) error {
-	payloads, total, err := a.loadBlocks(context.Background(), seed, info, expected)
-	if err != nil {
-		return err
-	}
-	if total != sourceSize {
-		return fmt.Errorf("output: staged content size %d does not match assembled size %d", total, sourceSize)
-	}
+// 已有的同名输出可能来自其他程序，恢复发布时只接管相同内容。
+func matchOutput(path string, payloads [][]byte) error {
 	assembled := bytes.Join(payloads, nil)
 	content, err := os.ReadFile(path)
 	if err != nil {

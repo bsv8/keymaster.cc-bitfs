@@ -119,7 +119,7 @@ func (t *BuyerTask) CompleteRetrieval(ctx context.Context, input RetrievalInput)
 		return nil, errors.New("bitfs: retrieved payload count does not match the authorization")
 	}
 	for index, hash := range hashes {
-		if err := t.Store.SaveExact("staging/"+hex.EncodeToString(hash), result.Payloads[index]); err != nil {
+		if err := t.Store.Save("staging/"+hex.EncodeToString(hash), result.Payloads[index]); err != nil {
 			return nil, err
 		}
 	}
