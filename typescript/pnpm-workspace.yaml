@@ -1,7 +1,7 @@
 # 精确放行本工作区采用的已验证发布版本。
 minimumReleaseAgeExclude:
   - bitfs-protocol@0.7.1
-  - keymaster-trade-scheduler@0.4.1
+  - keymaster-trade-scheduler@0.4.2
 
 overrides:
   "keymaster-multisig-pool@4.0.0>@bsv/sdk": 2.1.7

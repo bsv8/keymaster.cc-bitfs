@@ -51,8 +51,8 @@ importers:
         specifier: 5.1.6
         version: 5.1.6
       keymaster-trade-scheduler:
-        specifier: 0.4.1
-        version: 0.4.1
+        specifier: 0.4.2
+        version: 0.4.2
       keymaster-utxo-manager:
         specifier: 0.7.0
         version: 0.7.0
@@ -459,8 +459,8 @@ packages:
     resolution: {integrity: sha512-/74xS1It1qMd2M6atx9gwCefhjHhXWjHUgV4MX018JuKEe6LcwNj6ryHxXeozqf3PpnK7CzXMyh1Whbm9kGVVQ==}
     engines: {node: '>=18.0.0'}
 
-  keymaster-trade-scheduler@0.4.1:
-    resolution: {integrity: sha512-l+gr1rZM43BNB9M6eO3DIg0Zs/gjst47G5tHPyoOu4YeJASkHZFMhll0BJmIUKUZjcCj/P6P9z7tpUyuHHWxEQ==}
+  keymaster-trade-scheduler@0.4.2:
+    resolution: {integrity: sha512-LiiL1umSjYIbm/5f+bJy2H57sWkguUhKKw8V2l8+0WVEDn0JsPjmMDjVwz3acnjzFzAKGDMb9SFw63x4gJngOQ==}
 
   keymaster-utxo-manager@0.7.0:
     resolution: {integrity: sha512-/AhOUaiwybJ33Ao+TFvgJtaiCIU08jO9lfNNyRV3dGCIlprQ6Qe91mKlBVXQFGZwW7MIBXPk6VoCnCCL1E9Ohg==}
@@ -1334,7 +1334,7 @@ snapshots:
     dependencies:
       '@bsv/sdk': 2.1.7
 
-  keymaster-trade-scheduler@0.4.1: {}
+  keymaster-trade-scheduler@0.4.2: {}
 
   keymaster-utxo-manager@0.7.0: {}
 
