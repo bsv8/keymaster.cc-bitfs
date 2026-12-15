@@ -37,8 +37,8 @@ export interface BitfsSellerRuntimeDeps {
   journal: BitfsJournal;
   /** 买卖会话证据日志；用于从已开池会话中恢复原报价与池身份。 */
   sessions?: BitfsSessionJournal;
-  /** 返回当前卖方设置。 */
-  settings(): Readonly<BitfsSellerSettings>;
+  /** 返回指定 Seed 的当前卖方设置（实现可按文件返回独立价格）。 */
+  settings(seedHashHex: string): Readonly<BitfsSellerSettings>;
   /** 显式可信时钟；SDK 与运行单元都不自行拥有时钟。 */
   nowMs(): number;
 }
@@ -60,7 +60,7 @@ export class BitfsSellerRuntime {
     this.prune(nowMs);
     if (request.expires_at_ms <= nowMs) return null;
     signal?.throwIfAborted();
-    const settings = this.deps.settings();
+    const settings = this.deps.settings(request.body.hash);
     const dedup = dedupKey(request);
     const key = `${dedup.from_public_key}\0${dedup.message_id}`;
     if (this.seen.has(key)) return null;

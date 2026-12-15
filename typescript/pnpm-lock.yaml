@@ -42,8 +42,8 @@ importers:
         specifier: 0.3.2
         version: 0.3.2
       bitfs-protocol:
-        specifier: 0.7.1
-        version: 0.7.1
+        specifier: 0.7.2
+        version: 0.7.2
       bsv8-channel-protocol:
         specifier: 0.6.0
         version: 0.6.0
@@ -349,8 +349,8 @@ packages:
   bitcoin-libp2p@0.3.2:
     resolution: {integrity: sha512-5d/u7zFVYlEhRhLH01+XL7uB/W2VvCbsclto8KV0095LycQNVasPv4YSEngxNvt68KLUKhWUDLphl4D/nZ4OpA==}
 
-  bitfs-protocol@0.7.1:
-    resolution: {integrity: sha512-jskKzJGAYdvz61VDNg9errgxUkeqv1/BUazLe6FZiiGqTPkdw/GrZCsn26IVhJZZb20R1t/EhF0KzabdynDcAg==}
+  bitfs-protocol@0.7.2:
+    resolution: {integrity: sha512-rfyZPe+M0ckj/S9xMyGMyFRxHukZ8Kez+eLjSKeZ96CTlb8TvGJ3jhJKvncJG3IxQTDA4IslUbtuZz1ypUlg9A==}
 
   bsv8-channel-protocol@0.6.0:
     resolution: {integrity: sha512-BswoqVkrKLPkRUxzb/aAW2QILJm3Io5tznxJtIGzM/cJCgskCErNmvHlNiZqI8Tp7a+DAkPOSpf6ux8GxUPsxQ==}
@@ -1176,7 +1176,7 @@ snapshots:
       - react-native-webrtc
       - utf-8-validate
 
-  bitfs-protocol@0.7.1:
+  bitfs-protocol@0.7.2:
     dependencies:
       '@bsv/sdk': 2.0.5
       '@noble/curves': 2.0.1
