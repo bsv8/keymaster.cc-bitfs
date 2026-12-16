@@ -82,7 +82,7 @@ export interface BitfsBuyerDownloadPlan {
    * 内核驱动模式：为池登记并认领一批待请求内容（Seed Hash 或 Block Hash）。
    * 重复派发同一批幂等；与已完成的相同内容返回 `completed`；与其他池冲突返回 `conflict`。
    */
-  dispatchContent(sessionId: string, contentIds: readonly string[]): Promise<"dispatched" | "completed" | "conflict">;
+  dispatchContent(sessionId: string, contentIds: readonly string[], poolLess?: boolean): Promise<"dispatched" | "completed" | "conflict">;
   /** 内核驱动模式：返回当前派发中尚未完成的内容（保持派发顺序）。 */
   dispatchedContent(sessionId: string): Promise<string[]>;
   /** 请求结算：保留 accepted 的完成记录，其余未接受内容释放回待购；清空本池派发。 */
@@ -243,9 +243,9 @@ export function createBitfsBuyerDownloadPlan(input: {
     async registerPool(value) {
       const id = assertSession(value.sessionId);
       const seller = assertKey(value.sellerPublicKeyHex);
-      const blockPrice = assertAmount(value.fullBlockPriceSatoshis, true);
+      const blockPrice = assertAmount(value.fullBlockPriceSatoshis, false);
       const seedPrice = assertAmount(value.seedPriceSatoshis, false);
-      const budget = assertAmount(value.contentBudgetSatoshis, true);
+      const budget = assertAmount(value.contentBudgetSatoshis, false);
       const seedBudget = assertAmount(value.seedBudgetSatoshis, false);
       const blockBudget = assertAmount(value.blockBudgetSatoshis, false);
       if (typeof value.seedBudgetReserved !== "boolean") throw new Error("BitFS Seed 预算授权状态无效");
@@ -308,14 +308,15 @@ export function createBitfsBuyerDownloadPlan(input: {
       });
     },
     async completeSeed(sessionId, paidSatoshis) {
-      const paid = assertAmount(paidSatoshis, true);
+      const paid = assertAmount(paidSatoshis, false);
       await mutate((plan) => {
         if (plan.seedCompleted && plan.seedOwnerSessionId === sessionId) {
-          const previous = needPool(plan, sessionId).seedCommittedSatoshis;
+          const previous = plan.pools[sessionId]?.seedCommittedSatoshis ?? "0";
           if (previous !== paid) throw new Error("BitFS 重放的 Seed 付款金额与已验收记录不一致");
           return { plan, result: undefined };
         }
         if (plan.seedOwnerSessionId !== sessionId) throw new Error("BitFS Seed 付款未由当前费用池认领");
+        if (paid === "0" && !plan.pools[sessionId]) { plan.seedCompleted = true; return { plan, result: undefined }; }
         const pool = needPool(plan, sessionId);
         if (BigInt(pool.seedCommittedSatoshis) > 0n || (!pool.dispatch && BigInt(paid) > BigInt(pool.seedBudgetSatoshis))) {
           throw new Error("BitFS Seed 付款超过本池专用 Seed 预算");
@@ -329,7 +330,7 @@ export function createBitfsBuyerDownloadPlan(input: {
     },
     async setBlockHashes(values) {
       const hashes = [...new Set(values.map(assertHash))];
-      if (hashes.length === 0) throw new Error("BitFS Seed 没有文件 Block");
+      // 空文件的已验签 Seed 清单为空数组：这是合法完成态（total=completed=0），不再拦截。
       await mutate((plan) => {
         if (!plan.seedCompleted) throw new Error("BitFS Seed 付款由 Kind 5/7 验收前不能登记 Block");
         if (plan.blockHashesHex && !same(plan.blockHashesHex, hashes)) throw new Error("BitFS 同 Seed 收到冲突的 Block Hash 清单");
@@ -382,13 +383,13 @@ export function createBitfsBuyerDownloadPlan(input: {
         return { plan, result: hashes };
       });
     },
-    async dispatchContent(sessionId, contentIds) {
+    async dispatchContent(sessionId, contentIds, poolLess = false) {
       const ids = [...new Set(contentIds.map(assertHash))];
       if (ids.length === 0) throw new Error("BitFS 内核派发批次为空");
       return mutate((plan) => {
-        const pool = needPool(plan, sessionId);
-        if (pool.closed || pool.retired) return { plan, result: "conflict" as const };
-        if (pool.dispatch) return { plan, result: same(pool.dispatch, ids) ? "dispatched" as const : "conflict" as const };
+        const pool = poolLess ? undefined : needPool(plan, sessionId);
+        if (pool?.closed || pool?.retired) return { plan, result: "conflict" as const };
+        if (pool?.dispatch) return { plan, result: same(pool.dispatch, ids) ? "dispatched" as const : "conflict" as const };
         const seedHash = plan.seedHashHex;
         const wantsSeed = ids.includes(seedHash);
         const blockIds = ids.filter((id) => id !== seedHash);
@@ -408,8 +409,7 @@ export function createBitfsBuyerDownloadPlan(input: {
         // 已在内核决定，执行前仍由 SDK 按本次报价及池证明验证。
         if (wantsSeed) plan.seedOwnerSessionId = sessionId;
         for (const id of blockIds) plan.blocks[id] = { sessionId, state: "claimed" };
-        pool.dispatch = ids;
-        pool.inFlightBlockHashHex = blockIds[0];
+        if (pool) { pool.dispatch = ids; pool.inFlightBlockHashHex = blockIds[0]; }
         return { plan, result: "dispatched" as const };
       });
     },
@@ -425,7 +425,14 @@ export function createBitfsBuyerDownloadPlan(input: {
       const acceptedSet = new Set(accepted.map(assertHash));
       await mutate((plan) => {
         const pool = plan.pools[sessionId];
-        if (!pool?.dispatch) return { plan, result: undefined };
+        if (!pool) {
+          if (!plan.seedCompleted && plan.seedOwnerSessionId === sessionId && !acceptedSet.has(plan.seedHashHex)) plan.seedOwnerSessionId = undefined;
+          for (const [id, block] of Object.entries(plan.blocks)) {
+            if (block.sessionId === sessionId && block.state === "claimed" && !acceptedSet.has(id)) delete plan.blocks[id];
+          }
+          return { plan, result: undefined };
+        }
+        if (!pool.dispatch) return { plan, result: undefined };
         for (const id of pool.dispatch) {
           if (acceptedSet.has(id)) continue;
           if (id === plan.seedHashHex) {
@@ -454,7 +461,7 @@ export function createBitfsBuyerDownloadPlan(input: {
     },
     async completeBlock(sessionId, blockHashHex, paidSatoshis) {
       const hash = assertHash(blockHashHex);
-      const paid = assertAmount(paidSatoshis, true);
+      const paid = assertAmount(paidSatoshis, false);
       await mutate((plan) => {
         const block = plan.blocks[hash];
         if (block?.state === "completed" && block.sessionId === sessionId && block.paidSatoshis === paid) return { plan, result: undefined };
@@ -474,11 +481,11 @@ export function createBitfsBuyerDownloadPlan(input: {
     },
     async completeBlocks(sessionId, blocks) {
       const entries = blocks.map(({ blockHashHex, paidSatoshis }) => ({
-        hash: assertHash(blockHashHex), paid: assertAmount(paidSatoshis, true),
+        hash: assertHash(blockHashHex), paid: assertAmount(paidSatoshis, false),
       }));
       if (new Set(entries.map((entry) => entry.hash)).size !== entries.length) throw new Error("BitFS 批次含重复 Block");
       await mutate((plan) => {
-        const pool = needPool(plan, sessionId);
+        const pool = plan.pools[sessionId];
         if (entries.every(({ hash, paid }) => {
           const block = plan.blocks[hash];
           return block?.sessionId === sessionId && block.state === "completed" && block.paidSatoshis === paid;
@@ -489,19 +496,20 @@ export function createBitfsBuyerDownloadPlan(input: {
         }) ?? [];
         // 播放优先级可改变派发顺序；认领按 manifest 顺序重建，这里校验集合与池内责任，不要求顺序一致。
         const delivered = new Set(entries.map((entry) => entry.hash));
-        if (!pool.inFlightBlockHashHex || !delivered.has(pool.inFlightBlockHashHex)
+        if ((pool && (!pool.inFlightBlockHashHex || !delivered.has(pool.inFlightBlockHashHex)))
           || claimed.length !== delivered.size || claimed.some((hash) => !delivered.has(hash))) {
           throw new Error("BitFS 验收批次与当前池独占认领不一致");
         }
         const total = entries.reduce((sum, entry) => sum + BigInt(entry.paid), 0n);
-        if (!pool.dispatch && BigInt(pool.blockCommittedSatoshis) + total > BigInt(pool.blockBudgetSatoshis)) {
+        if (!pool && total !== 0n) throw new Error("正额批次缺少费用池");
+        if (pool && !pool.dispatch && BigInt(pool.blockCommittedSatoshis) + total > BigInt(pool.blockBudgetSatoshis)) {
           throw new Error("BitFS 批次付款超过本池专用 Block 预算");
         }
-        addPayment(pool, total.toString(10));
-        pool.blockCommittedSatoshis = (BigInt(pool.blockCommittedSatoshis) + total).toString(10);
+        if (pool) addPayment(pool, total.toString(10));
+        if (pool) pool.blockCommittedSatoshis = (BigInt(pool.blockCommittedSatoshis) + total).toString(10);
         for (const { hash, paid } of entries) plan.blocks[hash] = { sessionId, state: "completed", paidSatoshis: paid };
-        pool.inFlightBlockHashHex = undefined;
-        if (pool.dispatch && pool.dispatch.every((id) => id === plan.seedHashHex ? plan.seedCompleted : plan.blocks[id]?.state === "completed")) pool.dispatch = undefined;
+        if (pool) pool.inFlightBlockHashHex = undefined;
+        if (pool?.dispatch && pool.dispatch.every((id) => id === plan.seedHashHex ? plan.seedCompleted : plan.blocks[id]?.state === "completed")) pool.dispatch = undefined;
         plan.fileComplete = plan.blockHashesHex?.every((hash) => plan.blocks[hash]?.state === "completed") ?? false;
         return { plan, result: undefined };
       });
@@ -559,7 +567,7 @@ function validate(value: unknown, owner: string, seed: string, size: string, fil
     if (rawBlock.state === "completed") {
       const reused = rawBlock.reused === true;
       if (reused && (sessionId !== "local-content" || rawBlock.paidSatoshis !== "0")) throw new Error("复用内容不能伪造本次付款");
-      blocks[hash] = { sessionId, state: "completed", paidSatoshis: assertAmount(rawBlock.paidSatoshis, !reused), ...(reused ? { reused: true as const } : {}) };
+      blocks[hash] = { sessionId, state: "completed", paidSatoshis: assertAmount(rawBlock.paidSatoshis, false), ...(reused ? { reused: true as const } : {}) };
     }
     else if (rawBlock.state === "claimed") blocks[hash] = { sessionId, state: "claimed" };
     else throw new Error("BitFS Block 归属状态无效");
@@ -585,9 +593,9 @@ function parsePool(value: unknown, id: string): BitfsBuyerDownloadPool {
   if (value.retired !== undefined && typeof value.retired !== "boolean") throw new Error("BitFS 下载计划退出标记无效");
   const pool: BitfsBuyerDownloadPool = {
     sessionId: id, sellerPublicKeyHex: assertKey(value.sellerPublicKeyHex),
-    fullBlockPriceSatoshis: assertAmount(value.fullBlockPriceSatoshis, true),
+    fullBlockPriceSatoshis: assertAmount(value.fullBlockPriceSatoshis, false),
     seedPriceSatoshis: assertAmount(value.seedPriceSatoshis, false),
-    contentBudgetSatoshis: assertAmount(value.contentBudgetSatoshis, true),
+    contentBudgetSatoshis: assertAmount(value.contentBudgetSatoshis, false),
     seedBudgetSatoshis: assertAmount(value.seedBudgetSatoshis, false),
     seedBudgetReserved: value.seedBudgetReserved,
     blockBudgetSatoshis: assertAmount(value.blockBudgetSatoshis, false),

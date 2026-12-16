@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	bitfsdebug "github.com/bsv8/BitFSProtocol/debug"
+	"maps"
 	"os"
 
 	"github.com/bsv8/keymaster.cc-bitfs/store"
@@ -72,13 +73,15 @@ type AdapterInit struct {
 // that execution's kernel state and outbox; the seed-level pointer decides
 // which execution is current.
 type Adapter struct {
-	store    store.Repository
-	path     string
-	seedHash string
-	execID   string
-	clock    func() int64
-	state    scheduler.State
-	outbox   []OutboxEntry
+	// OpeningFee 在内核决定具体正额工作后解析本次开池费用。
+	OpeningFee func(scheduler.Command) (scheduler.Sats, error)
+	store      store.Repository
+	path       string
+	seedHash   string
+	execID     string
+	clock      func() int64
+	state      scheduler.State
+	outbox     []OutboxEntry
 }
 
 // ExecID returns the execution this adapter drives.
@@ -215,8 +218,52 @@ func (a *Adapter) Handle(event scheduler.Event) (output *scheduler.Result, failu
 	if err != nil {
 		return nil, err
 	}
+	if a.OpeningFee != nil {
+		base := a.state
+		changed := false
+		for _, command := range result.Commands {
+			if command.Type != "open" {
+				continue
+			}
+			fee, err := a.OpeningFee(command)
+			if err != nil {
+				return nil, err
+			}
+			if !changed {
+				base.Sellers = maps.Clone(a.state.Sellers)
+				changed = true
+			}
+			q := *command.Quote
+			q.Fees.Opening, q.Fees.Settlement = fee, fee
+			if event.Quote != nil && event.Quote.ID == q.ID {
+				event.Quote = &q
+			} else {
+				seller := *base.Sellers[command.SellerID]
+				seller.Quote = &q
+				base.Sellers[command.SellerID] = &seller
+			}
+		}
+		if changed {
+			result, err = scheduler.Step(base, event)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	previousState, previousOutbox := a.state, a.outbox
 	a.state = result.State
+	// 零额超时没有后续结算回调。与释放认领一起持久化，重启不能重发旧请求。
+	next := make([]OutboxEntry, 0, len(previousOutbox))
+	for _, entry := range previousOutbox {
+		if entry.Type == "download" {
+			r := a.state.Requests[entry.Command.RequestID]
+			if r != nil && r.PoolID == nil && (r.State == "rejected" || r.State == "settled") {
+				continue
+			}
+		}
+		next = append(next, entry)
+	}
+	a.outbox = next
 	for _, command := range result.Commands {
 		if a.hasCommand(command.CommandID) {
 			continue

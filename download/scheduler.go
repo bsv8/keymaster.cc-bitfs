@@ -1,7 +1,4 @@
-// Package download drives one BitFS download through the scheduler kernel over
-// one or more seller sessions. A seller session serves exactly one fee pool
-// (the protocol quote is per session), so a full file uses a seed pool and one
-// or more block pools, each on a fresh quote/session.
+// Package download drives delivery sessions and opens pools on demand for positive batches.
 package download
 
 import (
@@ -207,8 +204,8 @@ func (p *sessionPeer) Close(_ context.Context, _ string, kind12 []byte) ([]byte,
 // Run drives the download until every content item is purchased and every pool
 // is settled.
 func Run(ctx context.Context, options Options) (*bitfs.PurchaseResult, error) {
-	if (options.Task == nil && options.OpenTask == nil) || options.Store == nil || options.Output == nil || options.Accept == nil || options.Lock == nil || options.Arbitration == nil {
-		return nil, errors.New("download: task, store, output, accept, lock and arbitration resolver are required")
+	if (options.Task == nil && options.OpenTask == nil) || options.Store == nil || options.Output == nil || options.Accept == nil || options.Lock == nil {
+		return nil, errors.New("download: task, store, output, accept and lock are required")
 	}
 	if err := validateSeed(options.SeedHash); err != nil {
 		return nil, err
@@ -389,7 +386,7 @@ func Run(ctx context.Context, options Options) (*bitfs.PurchaseResult, error) {
 			return "", "", nil, fmt.Errorf("download: expected Kind 1, got %d", artifact.Kind())
 		}
 		raw := artifact.Bytes()
-		verified, err := buyer.AcceptQuote(options.Task.Facts(), raw)
+		verified, err := buyer.AcceptQuote(protocol.Facts{Now: time.Now()}, raw)
 		if err != nil {
 			untrackSession(session)
 			_ = session.Close()
@@ -414,24 +411,11 @@ func Run(ctx context.Context, options Options) (*bitfs.PurchaseResult, error) {
 			_ = session.Close()
 			return "", "", nil, err
 		}
-		arbiters := verified.SupportedArbiterPublicKeys()
-		if len(arbiters) == 0 {
-			untrackSession(session)
-			_ = session.Close()
-			return "", "", nil, errors.New("download: quote offers no arbiter")
-		}
-		arbiterPublicKey, err := options.Arbitration.Select(readCtx, arbiters)
-		if err != nil {
-			untrackSession(session)
-			_ = session.Close()
-			return "", "", nil, err
-		}
 		sessionID := hex.EncodeToString(randomRunID())
 		quotes.set(sellerID, sessionID, &host.QuoteRecord{
-			QuoteRaw:         raw,
-			SellerPublicKey:  sellerPublicKey,
-			ArbiterPublicKey: arbiterPublicKey,
-			ExpiresAtUnix:    terms.QuoteExpiresAtUnixSeconds,
+			QuoteRaw:        raw,
+			SellerPublicKey: sellerPublicKey,
+			ExpiresAtUnix:   terms.QuoteExpiresAtUnixSeconds,
 		})
 		votesMu.Lock()
 		if terms.RecommendedFilename != "" {
@@ -494,7 +478,7 @@ func Run(ctx context.Context, options Options) (*bitfs.PurchaseResult, error) {
 			// A fresh quote can take over an expired seat. Keep the old
 			// connection available to the pools already bound to it.
 			if old, err := quotes.Quote(ctx, sellerID, id); err == nil &&
-				old.ExpiresAtUnix <= options.Task.Facts().Now.Unix() {
+				old.ExpiresAtUnix <= time.Now().Unix() {
 				seat = key
 				break
 			}
@@ -515,21 +499,11 @@ func Run(ctx context.Context, options Options) (*bitfs.PurchaseResult, error) {
 		// protocol expiry is absolute Unix time and the scheduler clock may be
 		// advanced (restart, monotonic base); copying the absolute value would
 		// make a valid quote look expired in the scheduler domain.
-		protocolNow := options.Task.Facts().Now.Unix()
+		protocolNow := time.Now().Unix()
 		remainingSeconds := terms.QuoteExpiresAtUnixSeconds - protocolNow
 		if remainingSeconds <= 0 {
 			versionsMu.Unlock()
 			return errors.New("download: quote has no remaining protocol lifetime")
-		}
-		record, err := quotes.Quote(ctx, sellerID, sessionID)
-		if err != nil {
-			versionsMu.Unlock()
-			return err
-		}
-		minerFee, err := bitfs.PoolSettlementFee(options.Task.Signer.PublicKey(), record.SellerPublicKey, record.ArbiterPublicKey, options.Task.MinerFeeRate)
-		if err != nil {
-			versionsMu.Unlock()
-			return fmt.Errorf("download: estimate quote fees: %w", err)
 		}
 		quote := scheduler.Quote{
 			ID:         sessionID,
@@ -541,7 +515,7 @@ func Run(ctx context.Context, options Options) (*bitfs.PurchaseResult, error) {
 			SeedPrice:  new(big.Int).SetUint64(terms.SeedPriceSatoshis).String(),
 			TailPrice:  &tail,
 			MaxBlocks:  int64(terms.MaxBlocksPerBatch),
-			Fees: scheduler.Fees{Version: 1, Opening: fmt.Sprint(minerFee), Settlement: fmt.Sprint(minerFee),
+			Fees: scheduler.Fees{Version: 1, Opening: "0", Settlement: "0",
 				ArbitrationBase: "0", ArbitrationPerItem: "0"},
 		}
 		versionsMu.Unlock()
@@ -593,7 +567,7 @@ func Run(ctx context.Context, options Options) (*bitfs.PurchaseResult, error) {
 		}
 	}
 	limits := options.Config
-	if limits.MaxBlockPrice == "" || limits.MaxBlockPrice == "0" {
+	if limits.MaxBlockPrice == "" {
 		limits.MaxBlockPrice = new(big.Int).SetUint64(firstTerms.FullBlockPriceSatoshis).String()
 	}
 	if limits.BaseSeats < 1 {
@@ -613,7 +587,7 @@ func Run(ctx context.Context, options Options) (*bitfs.PurchaseResult, error) {
 		return nil, err
 	}
 	create := scheduler.CreateTaskInput{SeedHash: options.SeedHash}
-	info, ok, readErr := readLocalFile(options.Store)
+	info, ok, readErr := readLocalFile(options.Store, options.SeedHash)
 	if readErr != nil {
 		return nil, readErr
 	}
@@ -664,6 +638,31 @@ func Run(ctx context.Context, options Options) (*bitfs.PurchaseResult, error) {
 			monotonic.AdvanceTo(restored + 1)
 		}
 	}
+	adapter.OpeningFee = func(command scheduler.Command) (scheduler.Sats, error) {
+		record, err := quotes.Quote(ctx, command.SellerID, command.SessionID)
+		if err != nil {
+			return "", err
+		}
+		verified, err := buyer.AcceptQuote(options.Task.Facts(), record.QuoteRaw)
+		if err != nil {
+			return "", err
+		}
+		if options.Arbitration == nil {
+			return "0", nil
+		}
+		arbiter, err := options.Arbitration.Select(ctx, verified.SupportedArbiterPublicKeys())
+		if err != nil {
+			return "0", nil
+		}
+		selected := *record
+		selected.ArbiterPublicKey = arbiter
+		quotes.set(command.SellerID, command.SessionID, &selected)
+		fee, err := bitfs.PoolSettlementFee(options.Task.Signer.PublicKey(), record.SellerPublicKey, arbiter, options.Task.MinerFeeRate)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprint(fee), nil
+	}
 	ports := &host.BuyerPorts{
 		Task:    options.Task,
 		PeerFor: quoteForSession,
@@ -712,7 +711,7 @@ func Run(ctx context.Context, options Options) (*bitfs.PurchaseResult, error) {
 				if id != options.SeedHash {
 					continue
 				}
-				manifest, err := buildManifest(options.Store)
+				manifest, err := buildManifest(options.Store, options.SeedHash)
 				if err != nil {
 					logf("生成 manifest 失败: %v", err)
 					break
@@ -731,6 +730,16 @@ func Run(ctx context.Context, options Options) (*bitfs.PurchaseResult, error) {
 	}
 	ports.Feed = func(event scheduler.Event) error { return loop.Feed(ctx, event) }
 	ports.Settle = loop.Settle
+	ports.RequestState = func(ctx context.Context, id string) (string, error) {
+		state, err := loop.State(ctx)
+		if err != nil {
+			return "", err
+		}
+		if state.Requests[id] == nil {
+			return "", fmt.Errorf("download: unknown request %s", id)
+		}
+		return state.Requests[id].State, nil
+	}
 	state := adapter.State()
 	seatCount = max(1, state.Config.SeatsPerSeller)
 	for sellerID, seller := range state.Sellers {
@@ -747,6 +756,15 @@ func Run(ctx context.Context, options Options) (*bitfs.PurchaseResult, error) {
 		_ = loop.StopContext(stopCtx)
 	}()
 
+	if restored && state.Manifest == nil && state.Completed[options.SeedHash] != "" {
+		if !ok {
+			return nil, errors.New("download: missing accepted Seed")
+		}
+		manifestOnce = true
+		if err := loop.Feed(ctx, scheduler.Event{EventID: "manifest-" + options.SeedHash, Type: "manifest", BlockHashes: info.BlockHashes, ReusedBlockHashes: info.ReusedBlockHashes}); err != nil {
+			return nil, err
+		}
+	}
 	if options.RequestQuotes != nil {
 		if err := loop.Feed(ctx, scheduler.Event{EventID: "quote-source-ready", Type: "quote-source", Enabled: boolPointer(true)}); err != nil {
 			return nil, err
@@ -918,8 +936,8 @@ type manifestInfo struct {
 }
 
 // buildManifest 从本地已验证的 Seed 读出完整有序清单（含重复位置），按键检查可复用的本地块。
-func buildManifest(workStore store.Repository) (*manifestInfo, error) {
-	info, ok, err := readLocalFile(workStore)
+func buildManifest(workStore store.Repository, expected string) (*manifestInfo, error) {
+	info, ok, err := readLocalFile(workStore, expected)
 	if err != nil {
 		return nil, err
 	}

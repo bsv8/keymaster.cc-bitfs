@@ -60,6 +60,35 @@ func (t *BuyerTask) PrepareContentRequest(ctx context.Context, input ContentRequ
 	if len(input.ContentHashes) == 0 {
 		return nil, errors.New("bitfs: at least one content hash is required")
 	}
+	if input.PoolID == "" {
+		// 无池零额路径：协议层按实际批次金额判定（金额为零才不要求池；
+		// 正额无池由协议层拒绝）。请求与报价先于发送持久化到 free/<id>/。
+		artifact, _, err := buyer.PrepareContentRequest(ctx, protocol.Facts{Now: time.Now()}, buyer.RequestContentInput{
+			QuoteRaw:         input.QuoteRaw,
+			ContentHashes:    input.ContentHashes,
+			DeliveryDeadline: input.DeliveryDeadline,
+			Seed:             input.Seed,
+		}, t.Signer)
+		if err != nil {
+			return nil, fmt.Errorf("bitfs: prepare pool-less content request: %w", err)
+		}
+		kind5 := artifact.Bytes()
+		authorizationID, err := AuthorizationIDOfKind5(kind5)
+		if err != nil {
+			return nil, err
+		}
+		base := "free/" + authorizationID
+		if err := t.Store.SaveExact(base+"/quote.bin", input.QuoteRaw); err != nil {
+			return nil, err
+		}
+		if err := t.Store.SaveExact(base+"/kind5.bin", kind5); err != nil {
+			return nil, err
+		}
+		return &ContentRequest{
+			Kind5:           kind5,
+			AuthorizationID: authorizationID,
+		}, nil
+	}
 	state, err := LoadPoolState(t.Store, input.PoolID)
 	if err != nil {
 		return nil, err
@@ -101,7 +130,7 @@ func (t *BuyerTask) PrepareContentRequest(ctx context.Context, input ContentRequ
 	}
 	artifact, _, err := buyer.PrepareContentRequest(ctx, t.Facts(), buyer.RequestContentInput{
 		QuoteRaw:         input.QuoteRaw,
-		Pool:             state.Evidence,
+		Pool:             &state.Evidence,
 		ContentHashes:    input.ContentHashes,
 		DeliveryDeadline: input.DeliveryDeadline,
 		Seed:             input.Seed,
@@ -147,9 +176,9 @@ type DeliveryInput struct {
 	Seed  []byte
 }
 
-// DeliveryBundle is the atomically persisted, already-verified delivery before
-// per-block staging: recovery can finish the round (stage, journal, pay) even
-// after the authorization deadline, without re-verifying time-gated evidence.
+// DeliveryBundle binds a verified delivery to its exact signed payment.
+// The earlier verifiedBatch checkpoint covers interruptions before staging
+// and signing. Recovery preserves previously stored bundles byte for byte.
 type DeliveryBundle struct {
 	AuthorizationID           string   `json:"authorizationId"`
 	PaymentSequence           uint32   `json:"paymentSequence"`
@@ -167,7 +196,26 @@ type DeliveryResult struct {
 	PaymentSequence           uint32
 	SellerAmountAfterSatoshis uint64
 	CommittedSatoshis         uint64
+	// PaymentRequired 为 true 表示本批带付款授权且已生成 Kind 7；零额无池批次为 false。
+	PaymentRequired bool
 }
+
+// freeDeliveryBundle 是无池零额批次的已验货持久化包：验证通过后先落盘，
+// 再暂存；崩溃后凭包直接补齐暂存，不重新验时效性证据。
+type freeDeliveryBundle struct {
+	Facts    *protocol.Facts `json:"facts,omitempty"`
+	Seed     []byte          `json:"seed,omitempty"`
+	Kind6    []byte          `json:"kind6"`
+	Payloads [][]byte        `json:"payloads"`
+}
+
+// verifiedBatch 保存验货时的事实和原始输入，恢复时重新核验同一批次。
+type verifiedBatch struct {
+	Facts       protocol.Facts
+	Kind6, Seed []byte
+}
+
+func verifiedPath(poolID, id string) string { return poolPath(poolID, "verified-"+id+".json") }
 
 // CompleteDelivery verifies exact Kind 6 against the current pool state,
 // persists the round evidence, appends the payment journal and commits the
@@ -175,11 +223,17 @@ type DeliveryResult struct {
 // authorization is idempotent: it re-verifies and returns the saved Kind 7
 // without charging the pool twice.
 func (t *BuyerTask) CompleteDelivery(ctx context.Context, input DeliveryInput) (*DeliveryResult, error) {
-	if t.Signer == nil || t.Facts == nil || t.Store == nil || t.Ledger == nil {
-		return nil, errors.New("bitfs: store, ledger, signer and facts are required")
+	if t.Signer == nil || t.Facts == nil || t.Store == nil {
+		return nil, errors.New("bitfs: store, signer and facts are required")
 	}
 	if len(input.Kind6) == 0 {
 		return nil, errors.New("bitfs: kind6 is required")
+	}
+	if input.PoolID == "" {
+		return t.completePoolLessDelivery(ctx, input)
+	}
+	if t.Ledger == nil {
+		return nil, errors.New("bitfs: ledger is required for pool deliveries")
 	}
 	state, err := LoadPoolState(t.Store, input.PoolID)
 	if err != nil {
@@ -223,19 +277,65 @@ func (t *BuyerTask) CompleteDelivery(ctx context.Context, input DeliveryInput) (
 	if err != nil {
 		return nil, err
 	}
-	payloads, artifact, err := buyer.VerifyDelivery(ctx, t.Facts(), buyer.VerifyDeliveryInput{
-		Authorization: buyer.BuyerAuthorizationEvidence{RawKind1: quoteRaw, RawKind5: kind5},
-		Pool:          verificationPool,
-		DeliveryRaw:   input.Kind6,
-		Seed:          input.Seed,
+	checkpoint := verifiedBatch{t.Facts(), input.Kind6, input.Seed}
+	path := verifiedPath(input.PoolID, authorizationID)
+	if raw, err := t.Store.Load(path); err == nil {
+		if err := json.Unmarshal(raw, &checkpoint); err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(checkpoint.Kind6, input.Kind6) {
+			return nil, errors.New("bitfs: conflicting verified delivery")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	auth := buyer.BuyerAuthorizationEvidence{RawKind1: quoteRaw, RawKind5: kind5}
+	verified, err := buyer.VerifyContentDelivery(ctx, checkpoint.Facts, buyer.VerifyDeliveryInput{
+		Authorization: auth, Pool: &verificationPool, DeliveryRaw: input.Kind6, Seed: checkpoint.Seed,
 	}, t.Signer)
 	if err != nil {
 		return nil, fmt.Errorf("bitfs: verify delivery: %w", err)
 	}
-	kind7 := artifact.Bytes()
-	// Persist the verified delivery bundle and exact Kind 6/7 before staging a
-	// single payload: a crash anywhere after this point can complete the round
-	// from the bundle, including partial staging and expired deadlines.
+	if !verified.PaymentRequired {
+		return nil, errors.New("bitfs: pool delivery lacks payment authorization")
+	}
+	raw, err := json.Marshal(checkpoint)
+	if err != nil {
+		return nil, err
+	}
+	if err := t.Store.SaveExact(path, raw); err != nil {
+		return nil, err
+	}
+	if err := t.Store.SaveExact(poolPath(input.PoolID, kindName("kind6", authorizationID)), input.Kind6); err != nil {
+		return nil, err
+	}
+	payloads := verified.Payloads
+	if err := t.stageDelivery(state, authorization, payloads); err != nil {
+		return nil, err
+	}
+	paymentPath := poolPath(input.PoolID, kindName("kind7", authorizationID))
+	kind7, err := t.Store.Load(paymentPath)
+	if errors.Is(err, os.ErrNotExist) && recorded == nil {
+		if previous, loadErr := LoadDeliveryBundle(t.Store, input.PoolID, authorizationID); loadErr == nil {
+			if !bytes.Equal(previous.Kind6, input.Kind6) {
+				return nil, errors.New("bitfs: conflicting delivery bundle")
+			}
+			kind7 = previous.Kind7
+		} else if errors.Is(loadErr, os.ErrNotExist) {
+			artifact, signErr := buyer.PrepareDeliveryPayment(ctx, t.Facts(), buyer.PrepareDeliveryPaymentInput{Authorization: auth, Pool: &verificationPool, Verified: verified}, t.Signer)
+			if signErr != nil {
+				return nil, signErr
+			}
+			kind7 = artifact.Bytes()
+		} else {
+			return nil, loadErr
+		}
+		if err := t.Store.SaveExact(paymentPath, kind7); err != nil {
+			return nil, err
+		}
+	} else if err != nil {
+		return nil, err
+	}
 	bundle := DeliveryBundle{
 		AuthorizationID:           authorizationID,
 		PaymentSequence:           authorization.PaymentSequence,
@@ -248,18 +348,7 @@ func (t *BuyerTask) CompleteDelivery(ctx context.Context, input DeliveryInput) (
 	if err != nil {
 		return nil, fmt.Errorf("bitfs: encode delivery bundle: %w", err)
 	}
-	if err := t.Store.Save(poolPath(input.PoolID, "delivered-"+authorizationID+".json"), encodedBundle); err != nil {
-		return nil, err
-	}
-	if err := t.Store.SaveExact(poolPath(input.PoolID, kindName("kind6", authorizationID)), input.Kind6); err != nil {
-		return nil, err
-	}
-	if err := t.Store.SaveExact(poolPath(input.PoolID, kindName("kind7", authorizationID)), kind7); err != nil {
-		return nil, err
-	}
-	// Persist the delivered bytes before advancing any payment state: a crash
-	// after this point must never leave a paid round whose content is missing.
-	if err := t.stageDelivery(state, authorization, payloads); err != nil {
+	if err := t.Store.SaveExact(poolPath(input.PoolID, "delivered-"+authorizationID+".json"), encodedBundle); err != nil {
 		return nil, err
 	}
 	if recorded != nil {
@@ -282,6 +371,7 @@ func (t *BuyerTask) CompleteDelivery(ctx context.Context, input DeliveryInput) (
 			AuthorizationID:           authorizationID,
 			PaymentSequence:           recorded.PaymentSequence,
 			SellerAmountAfterSatoshis: recorded.SellerAmountSatoshis,
+			PaymentRequired:           true,
 		}, nil
 	}
 	if uint32(authorization.PaymentSequence) != state.PaymentSequence+1 {
@@ -317,6 +407,167 @@ func (t *BuyerTask) CompleteDelivery(ctx context.Context, input DeliveryInput) (
 		PaymentSequence:           authorization.PaymentSequence,
 		SellerAmountAfterSatoshis: authorization.SellerAmountAfterSatoshis,
 		CommittedSatoshis:         authorization.SellerAmountAfterSatoshis - state.SellerAmountSatoshis,
+		PaymentRequired:           true,
+	}, nil
+}
+
+// ResumeVerifiedDelivery 只以完整验货记录恢复，不把暂存文件或单独的 Kind 6 当作验货成功。
+func (t *BuyerTask) ResumeVerifiedDelivery(ctx context.Context, kind5 []byte) (*DeliveryResult, error) {
+	id, err := AuthorizationIDOfKind5(kind5)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := t.Store.Load("free/" + id + "/bundle.json")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var bundle freeDeliveryBundle
+	if err := json.Unmarshal(raw, &bundle); err != nil {
+		return nil, err
+	}
+	return t.CompleteDelivery(ctx, DeliveryInput{Kind5: kind5, Kind6: bundle.Kind6})
+}
+
+// completePoolLessDelivery verifies a zero-amount Kind 6 without any pool:
+// verify once, persist the verified bundle first, then stage idempotently.
+// A repeated identical Kind 6 resumes from the persisted bundle.
+func (t *BuyerTask) completePoolLessDelivery(ctx context.Context, input DeliveryInput) (*DeliveryResult, error) {
+	if len(input.Kind5) == 0 {
+		return nil, errors.New("bitfs: kind5 is required for pool-less delivery")
+	}
+	authorizationID, err := AuthorizationIDOfKind5(input.Kind5)
+	if err != nil {
+		return nil, fmt.Errorf("bitfs: kind5 is invalid: %w", err)
+	}
+	base := "free/" + authorizationID
+	savedKind5, err := t.Store.Load(base + "/kind5.bin")
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(savedKind5, input.Kind5) {
+		return nil, errors.New("bitfs: pool-less request differs from stored Kind 5")
+	}
+	signedQuoteRaw, err := t.Store.Load(base + "/quote.bin")
+	if err != nil {
+		return nil, fmt.Errorf("bitfs: pool-less quote is missing: %w", err)
+	}
+	signedQuote, err := content.DecodeSignedFileQuote(signedQuoteRaw)
+	if err != nil {
+		return nil, err
+	}
+	terms, err := content.DecodeFileQuoteTerms(signedQuote.FileQuoteTermsCBOR)
+	if err != nil {
+		return nil, err
+	}
+	seedHashHex := hex.EncodeToString(terms.SeedHash)
+	artifact, err := wire.ParseAs(wire.ContentRequest, input.Kind5)
+	if err != nil {
+		return nil, err
+	}
+	signed, err := wire.DecodeContentRequest(artifact)
+	if err != nil {
+		return nil, err
+	}
+	unified, err := content.DecodeUnifiedContentRequest(signed.PaymentAuthorizationCBOR)
+	if err != nil {
+		return nil, err
+	}
+	if unified.PaymentAuthorization != nil && !unified.Legacy {
+		return nil, errors.New("bitfs: pool-less delivery request must not carry a payment authorization")
+	}
+	bundlePath := base + "/bundle.json"
+	var payloads [][]byte
+	if rawBundle, err := t.Store.Load(bundlePath); err == nil {
+		var bundle freeDeliveryBundle
+		if err := json.Unmarshal(rawBundle, &bundle); err != nil {
+			return nil, fmt.Errorf("bitfs: decode pool-less bundle: %w", err)
+		}
+		if !bytes.Equal(bundle.Kind6, input.Kind6) {
+			return nil, errors.New("bitfs: pool-less delivery differs from persisted bundle")
+		}
+		if bundle.Facts != nil {
+			verified, verifyErr := buyer.VerifyContentDelivery(ctx, *bundle.Facts, buyer.VerifyDeliveryInput{
+				Authorization: buyer.BuyerAuthorizationEvidence{RawKind1: signedQuoteRaw, RawKind5: savedKind5},
+				DeliveryRaw:   bundle.Kind6, Seed: bundle.Seed,
+			}, t.Signer)
+			if verifyErr != nil {
+				return nil, verifyErr
+			}
+			if verified.PaymentRequired {
+				return nil, errors.New("bitfs: unexpected payment on restored delivery")
+			}
+			payloads = verified.Payloads
+		} else {
+			// Older verified bundles have no recorded clock. Check the exact signature and binding.
+			artifact, err := wire.ParseAs(wire.ContentDelivery, bundle.Kind6)
+			if err != nil {
+				return nil, err
+			}
+			delivery, err := wire.DecodeContentDelivery(artifact)
+			if err != nil {
+				return nil, err
+			}
+			if err := protocol.VerifyWireDocument(signedQuote.SellerPublicKey, protocol.WireVersion, 6, delivery.ContentDeliveryCBOR, delivery.SellerContentDeliverySignature); err != nil {
+				return nil, err
+			}
+			id, err := content.DecodeContentDeliveryDocument(delivery.ContentDeliveryCBOR)
+			if err != nil || hex.EncodeToString(id[:]) != authorizationID {
+				return nil, errors.New("bitfs: delivery reference mismatch")
+			}
+			payloads, err = content.DecodeContentPayloads(delivery.ContentPayloadsCBOR)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if len(payloads) != len(bundle.Payloads) {
+			return nil, errors.New("bitfs: delivery bundle count mismatch")
+		}
+		for i, data := range payloads {
+			if !bytes.Equal(data, bundle.Payloads[i]) {
+				return nil, errors.New("bitfs: delivery bundle payload mismatch")
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	} else {
+		facts := protocol.Facts{Now: time.Now()}
+		verified, err := buyer.VerifyContentDelivery(ctx, facts, buyer.VerifyDeliveryInput{
+			Authorization: buyer.BuyerAuthorizationEvidence{RawKind1: signedQuoteRaw, RawKind5: input.Kind5},
+			DeliveryRaw:   input.Kind6,
+			Seed:          input.Seed,
+		}, t.Signer)
+		if err != nil {
+			return nil, fmt.Errorf("bitfs: verify pool-less delivery: %w", err)
+		}
+		if verified.PaymentRequired {
+			return nil, errors.New("bitfs: pool-less delivery unexpectedly requires payment")
+		}
+		payloads = verified.Payloads
+		encoded, err := json.Marshal(freeDeliveryBundle{
+			Facts: &facts, Seed: input.Seed,
+			Kind6:    append([]byte(nil), input.Kind6...),
+			Payloads: clonePayloads(payloads),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("bitfs: encode pool-less bundle: %w", err)
+		}
+		if err := t.Store.SaveExact(bundlePath, encoded); err != nil {
+			return nil, err
+		}
+	}
+	if err := t.Store.SaveExact(base+"/kind6.bin", input.Kind6); err != nil {
+		return nil, err
+	}
+	if err := t.stagePayloads(unified.ContentHashes, seedHashHex, payloads); err != nil {
+		return nil, err
+	}
+	return &DeliveryResult{
+		Payloads:        clonePayloads(payloads),
+		AuthorizationID: authorizationID,
+		PaymentRequired: false,
 	}, nil
 }
 
@@ -327,6 +578,12 @@ func (t *BuyerTask) stageDelivery(state *PoolState, authorization *content.Payme
 	if err != nil {
 		return fmt.Errorf("bitfs: decode authorization hashes: %w", err)
 	}
+	return t.stagePayloads(hashes, state.Meta.SeedHashHex, payloads)
+}
+
+// stagePayloads writes verified payloads into staging by content hash, plus
+// the seed copy when the batch carries the seed itself.
+func (t *BuyerTask) stagePayloads(hashes [][]byte, seedHashHex string, payloads [][]byte) error {
 	if len(hashes) != len(payloads) {
 		return errors.New("bitfs: delivery payload count does not match the authorization")
 	}
@@ -335,7 +592,7 @@ func (t *BuyerTask) stageDelivery(state *PoolState, authorization *content.Payme
 		if err := t.Store.Save("staging/"+encoded, payloads[index]); err != nil {
 			return err
 		}
-		if state.Meta.SeedHashHex != "" && encoded == state.Meta.SeedHashHex {
+		if seedHashHex != "" && encoded == seedHashHex {
 			if err := t.Store.Save("staging/seed", payloads[index]); err != nil {
 				return err
 			}
@@ -663,12 +920,6 @@ func CompletePendingRound(ctx context.Context, task *BuyerTask, poolID string, s
 	}
 	authorizationID, err := AuthorizationIDOfKind5(pending)
 	if err != nil {
-		return false, err
-	}
-	if _, err := LoadDeliveryBundle(task.Store, poolID, authorizationID); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
 		return false, err
 	}
 	return task.completePendingFromBundle(ctx, kind7Sender{send: send}, poolID, authorizationID, pending)

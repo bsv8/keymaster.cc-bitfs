@@ -124,7 +124,7 @@ export class SchedulerAdapter {
    * 投递一个事实并推进内核；命令登记进 outbox 后与状态一起原子保存。
    * 返回本次新产生的命令，由执行层按 commandId 幂等执行。
    */
-  handle(input: SchedulerEventInput): Promise<Command[]> {
+  handle(input: SchedulerEventInput, openingFee?: (command: Extract<Command, { type: "open" }>) => Promise<string | void>): Promise<Command[]> {
     return this.mutate(async () => {
       if (this.retired) return [];
       const receivedAt = this.clock.now();
@@ -135,6 +135,19 @@ export class SchedulerAdapter {
       let result: Result;
       try {
         result = step(this.state, event);
+        // 纯内核先分配内容。仅对实际开池意图取得费率，再以同一事件生成持久状态。
+        if (openingFee && result.commands.some(command => command.type === "open")) {
+          const base = structuredClone(this.state);
+          for (const command of result.commands) {
+            if (command.type !== "open") continue;
+            const fee = await openingFee(command);
+            if (!fee) continue;
+            const quote = event.type === "quote" && event.quote.id === command.quote.id
+              ? event.quote : base.sellers[command.sellerId]?.quote;
+            if (quote?.id === command.quote.id) quote.fees = { ...quote.fees, opening: fee, settlement: fee };
+          }
+          result = step(base, event);
+        }
       } catch (error) {
         traceBitfs("scheduler.event.failed", () => ({
           seedHash: this.state.seedHash, eventId: event.eventId, event,
@@ -142,7 +155,9 @@ export class SchedulerAdapter {
         }));
         throw error;
       }
-      const next = [...this.outbox];
+      // 最后一批可能直接结束任务。交付完成事实与对应命令的确认必须同一次写入。
+      const next = this.outbox.filter(({ command }) => command.type !== "download"
+        || result.state.requests[command.requestId]?.state !== "settled");
       for (const command of result.commands) {
         if (!next.some((entry) => entry.commandId === command.commandId)) {
           next.push({ commandId: command.commandId, type: command.type, revision: command.revision, command });

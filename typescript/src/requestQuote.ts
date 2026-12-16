@@ -18,7 +18,7 @@ export async function findBitfsSellerRequestQuote(sessions: BitfsSessionJournal,
     if (record.role !== "seller" || record.ownerPublicKeyHex !== poolRecord.ownerPublicKeyHex
       || record.counterpartyPublicKeyHex !== poolRecord.counterpartyPublicKeyHex) continue;
     const raw = await sessions.getEvidence(record.sessionId, "kind1-quote");
-    if (raw && hex(inspectFileQuoteReference(raw)) === id) return { raw, seedHashHex: record.seedHashHex };
+    if (raw && hex(inspectFileQuoteReference(raw)) === id) return { raw, seedHashHex: record.seedHashHex, sellerContext: record.sellerContext };
   }
   throw new Error("BitFS 请求引用了未持有的原始报价");
 }

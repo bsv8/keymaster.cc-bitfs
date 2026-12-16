@@ -75,10 +75,10 @@ func loadPlaybackTerms(repo store.Repository, seed, execID string, state schedul
 	if errors.Is(err, fs.ErrNotExist) {
 		// Older executions retain the original signed quote in the Seed pool.
 		for _, request := range state.Requests {
-			if request.State != "settled" || !slices.Contains(request.ContentIDs, seed) {
+			if request.State != "settled" || !slices.Contains(request.ContentIDs, seed) || request.PoolID == nil {
 				continue
 			}
-			meta, loadErr := bitfs.LoadPoolMeta(repo, host.ExecPoolID(execID, request.PoolID))
+			meta, loadErr := bitfs.LoadPoolMeta(repo, host.ExecPoolID(execID, *request.PoolID))
 			if loadErr != nil {
 				return nil, loadErr
 			}

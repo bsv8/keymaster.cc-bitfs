@@ -64,7 +64,7 @@ async function get(config: Config, key: Uint8Array, wallet: Wallet, host: Libp2p
   const buyer = createBitfsBuyer({
     identity: () => ({ owner: wallet.owner, network: config.Network, generation: 1 }),
     settings: async () => ({ ...SCHEDULER_HOST_DEFAULTS, poolBlocks: config.Network === "main" ? 30 : 10, maxFullBlockPriceSatoshis: config.MaxBlockPrice,
-      buyerAutoPurchaseEnabled: true, maxConcurrentDownloads: 1, refundDelayBlocks: 5, schedulerSeatsPerSeller: config.SeatsPerSeller }),
+      maxConcurrentDownloads: 1, refundDelayBlocks: 5, schedulerSeatsPerSeller: config.SeatsPerSeller }),
     signer: wallet.signer, content, journal, lifecycle: lifecycle.signal, tryLock: lock,
     publishDemand: async (seedHashHex, signal, prepared) => {
       const address = host.getMultiaddrs()[0];
@@ -135,7 +135,7 @@ async function get(config: Config, key: Uint8Array, wallet: Wallet, host: Libp2p
   const cancel = () => { void buyer.stop(seed).catch(error => { failure = error; release(); }); };
   stop.addEventListener("abort", cancel, { once: true });
   try {
-    const snapshot = await (resume ? buyer.resume(seed) : buyer.download(seed));
+    const snapshot = await (resume ? buyer.resume(seed, true) : buyer.download(seed, true));
     if (snapshot.requestMessageId === null) throw new Error("BitFS 下载仍在运行");
     if (stop.aborted) cancel();
     await done;

@@ -56,6 +56,25 @@ func (s *Seller) Serve(ctx context.Context, sessionID string, session Session) (
 			}
 			return fmt.Errorf("sell: read artifact: %w", err)
 		}
+		if artifact.Kind() == wire.ContentRequest {
+			if signed, derr := content.DecodeSignedContentRequest(artifact.Bytes()); derr == nil {
+				if unified, uerr := content.DecodeUnifiedContentRequest(signed.PaymentAuthorizationCBOR); uerr == nil && unified.PaymentAuthorization == nil && !unified.Legacy {
+					// 统一零额请求只绑定报价会话本身，不经池路由。
+					kind6, err := s.PreparePoolLessDelivery(ctx, sessionID, artifact.Bytes())
+					if err != nil {
+						return err
+					}
+					delivery, err := wire.ParseAs(wire.ContentDelivery, kind6)
+					if err != nil {
+						return err
+					}
+					if err := session.Write(delivery); err != nil {
+						return err
+					}
+					continue
+				}
+			}
+		}
 		recordID, err := s.poolRecordForArtifact(sessionID, artifact)
 		if err != nil {
 			return err

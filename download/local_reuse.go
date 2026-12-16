@@ -3,6 +3,7 @@ package download
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -43,7 +44,7 @@ func sharedScheduler(limits scheduler.Config) (*scheduler.Scheduler, error) {
 }
 
 // readLocalFile 只查暂存键，已付款内容不重复验货。
-func readLocalFile(workStore store.Repository) (localFileInfo, bool, error) {
+func readLocalFile(workStore store.Repository, expected string) (localFileInfo, bool, error) {
 	if workStore == nil {
 		return localFileInfo{}, false, nil
 	}
@@ -53,6 +54,9 @@ func readLocalFile(workStore store.Repository) (localFileInfo, bool, error) {
 	}
 	if err != nil {
 		return localFileInfo{}, false, err
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(seed)) != expected {
+		return localFileInfo{}, false, errors.New("bitfs: staged Seed hash mismatch")
 	}
 	if len(seed)%masterseed.DigestSize != 0 {
 		return localFileInfo{}, false, fmt.Errorf("bitfs: invalid Seed length %d", len(seed))

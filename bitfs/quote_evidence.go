@@ -19,3 +19,17 @@ func requestQuote(s store.Repository, meta *PoolMeta, authorizationID string) ([
 	}
 	return meta.QuoteRaw()
 }
+
+// PendingRequestTerms returns the exact quote and deadline that the buyer already signed.
+func PendingRequestTerms(s store.Repository, meta *PoolMeta, pending []byte) ([]byte, int64, error) {
+	id, err := AuthorizationIDOfKind5(pending)
+	if err != nil {
+		return nil, 0, err
+	}
+	_, auth, err := decodeKind5(pending)
+	if err != nil {
+		return nil, 0, err
+	}
+	raw, err := requestQuote(s, meta, id)
+	return raw, auth.DeliveryDeadlineUnixSeconds, err
+}

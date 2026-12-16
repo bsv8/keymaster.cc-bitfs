@@ -117,6 +117,7 @@ export type BitfsEvidenceName = BitfsFixedEvidenceName
   | `kind12-close-signature-${string}`
   | `kind1-request-quote-${string}`
   | `kind5-content-request-${string}`
+  | `delivery-verified-at-${string}`
   | `kind6-content-delivery-${string}`
   | `kind7-payment-update-${string}`
   | `kind7-payment-sign-digest-${string}`
@@ -165,6 +166,11 @@ export interface BitfsSessionRecord {
   failureMessage?: string;
   /** 被新采购接替后仅允许旧资金恢复，不能继续请求内容。 */
   replacedBySessionId?: string;
+  /**
+   * 卖方报价命中时的宿主上下文（不透明的稳定仓身份），创建会话时写入。
+   * 交付时回传给宿主内容解析器，重启恢复后保持报价与交付同源；买方会话不使用。
+   */
+  sellerContext?: string;
 }
 
 export interface BitfsSessionJournal {
@@ -173,7 +179,7 @@ export interface BitfsSessionJournal {
   /** 读取会话记录。 */
   get(sessionId: string): Promise<BitfsSessionRecord | undefined>;
   /** 按 revision + Provider ETag 原子推进阶段。 */
-  update(sessionId: string, expectedRevision: number, patch: Partial<Pick<BitfsSessionRecord, "phase" | "pendingTxid" | "pendingAuthorizationId" | "deadlineUnixSeconds" | "refundLockTime" | "failureCode" | "failureMessage" | "replacedBySessionId" | "generation" | "runtimeInstanceId">>, nowMs: number): Promise<BitfsSessionRecord>;
+  update(sessionId: string, expectedRevision: number, patch: Partial<Pick<BitfsSessionRecord, "phase" | "pendingTxid" | "pendingAuthorizationId" | "deadlineUnixSeconds" | "refundLockTime" | "failureCode" | "failureMessage" | "replacedBySessionId" | "generation" | "runtimeInstanceId" | "sellerContext">>, nowMs: number): Promise<BitfsSessionRecord>;
   /** 先以 create-only 保存 exact bytes，回读一致后再把引用加入会话。 */
   putEvidence(sessionId: string, expectedRevision: number, name: BitfsEvidenceName, bytes: Uint8Array, nowMs: number): Promise<BitfsSessionRecord>;
   /** 读取 exact evidence 防御性副本。 */
@@ -289,6 +295,7 @@ function parseRecoveredFields(record: BitfsSessionRecord): BitfsSessionRecord {
   if (record.deadlineUnixSeconds !== undefined && !/^[1-9][0-9]*$/u.test(record.deadlineUnixSeconds)) throw new Error("BitFS 会话截止时间错误");
   if (record.refundLockTime !== undefined && (!Number.isSafeInteger(record.refundLockTime) || record.refundLockTime < 0 || record.refundLockTime > 0xffffffff)) throw new Error("BitFS 会话退款锁错误");
   if (record.replacedBySessionId !== undefined && !SESSION_ID.test(record.replacedBySessionId)) throw new Error("BitFS 替换任务编号无效");
+  if (record.sellerContext !== undefined && (typeof record.sellerContext !== "string" || !/^[^\u0000-\u001f\u007f-\u009f]{1,128}$/u.test(record.sellerContext))) throw new Error("BitFS 会话卖方上下文错误");
   if (record.failureMessage !== undefined && (typeof record.failureMessage !== "string" || record.failureMessage.length > 2048)) throw new Error("BitFS 会话失败原因错误");
   if (record.failureCode !== undefined && !/^[a-z0-9._-]{1,64}$/u.test(record.failureCode)) throw new Error("BitFS 会话失败码错误");
   return {
@@ -321,7 +328,7 @@ const evidenceNames = new Set<BitfsFixedEvidenceName>([
 function assertSessionId(value: string): string { if (!SESSION_ID.test(value)) throw new TypeError("BitFS 会话 ID 不合法"); return value; }
 function assertEvidenceName(value: BitfsEvidenceName): BitfsEvidenceName {
   if (evidenceNames.has(value as BitfsFixedEvidenceName)
-    || /^(kind2-sign-digest|kind2-signature|kind5-sign-digest|kind5-signature|kind1-request-quote|kind5-content-request|kind6-content-delivery|kind7-payment-update|kind7-payment-sign-digest|kind7-payment-signature|kind12-close-sign-digest|kind12-close-signature|latest-payment-transaction|seller-speed-sample|kind10-retrieval-request|kind11-retrieval-response)-[0-9a-f]{64}$/u.test(value)) return value;
+    || /^(kind2-sign-digest|kind2-signature|kind5-sign-digest|kind5-signature|kind1-request-quote|kind5-content-request|delivery-verified-at|kind6-content-delivery|kind7-payment-update|kind7-payment-sign-digest|kind7-payment-signature|kind12-close-sign-digest|kind12-close-signature|latest-payment-transaction|seller-speed-sample|kind10-retrieval-request|kind11-retrieval-response)-[0-9a-f]{64}$/u.test(value)) return value;
   throw new TypeError("BitFS 证据名不合法");
 }
 function uniqueEvidence(values: readonly BitfsEvidenceName[]): BitfsEvidenceName[] { return [...new Set(values)].sort(); }

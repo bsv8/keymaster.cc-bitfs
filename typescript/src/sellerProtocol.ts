@@ -1,3 +1,4 @@
+import { traceBitfs } from "./debug.js";
 import { assertBitfsDeliveryCapacity } from "./sellerFundingPolicy.js";
 import { findBitfsSellerRequestQuote, readBitfsRequestQuote } from "./requestQuote.js";
 // Keymaster 自有的 BitFS 卖方状态机。
@@ -8,6 +9,8 @@ import {
   completeSellerPayment,
   buildRefundSubmission,
   inspectSellerDeliveryRequest,
+  decodeContentRequest,
+  decodeSignedContentRequest,
   inspectPoolArtifactReference,
   prepareSellerDelivery,
   prepareSellerPresign,
@@ -40,7 +43,7 @@ export interface BitfsSellerContentResolution {
   seed?: Uint8Array;
 }
 
-/** 从 exact Kind 5 到本地内容的受限端口。 */
+/** 从 exact Kind 5 到本地内容的受限端口（统一内容请求：带授权走池校验，无授权走零额校验）。 */
 export interface BitfsSellerContentResolver {
   /** 只有 SDK 能公开验证后 Hash 时才能为 true。 */
   readonly ready: boolean;
@@ -48,11 +51,17 @@ export interface BitfsSellerContentResolver {
     /** exact Kind 1。 */
     quoteRaw: Uint8Array;
     /** 当前池证据。 */
-    pool: SellerPoolEvidence;
+    pool?: SellerPoolEvidence;
     /** exact Kind 5。 */
     requestRaw: Uint8Array;
     /** 本会话绑定的 Seed Hash。 */
     seedHashHex: string;
+    /**
+     * 本次销售报价命中时持久化的宿主上下文（不透明稳定仓身份）。
+     * 宿主须据此从报价同一来源读取内容，不得在交付时重新决定来源；
+     * 旧会话缺省时由宿主按其兼容策略处理。
+     */
+    sellerContext?: string;
   }): Promise<BitfsSellerContentResolution>;
 }
 
@@ -104,8 +113,9 @@ export class BitfsSellerProtocol implements BitfsSellerProtocolPort {
     this.ready = deps.content.ready;
   }
 
-  async openSession(input: { sessionId: string; quoteBytes: Uint8Array; seedHashHex: string; counterpartyPublicKeyHex: string }): Promise<void> {
+  async openSession(input: { sessionId: string; quoteBytes: Uint8Array; seedHashHex: string; counterpartyPublicKeyHex: string; sellerContext?: string }): Promise<void> {
     if (!this.ready) throw new Error("BitFS 卖方内容解析端口未就绪");
+    if (input.sellerContext !== undefined && !/^[^\u0000-\u001f\u007f-\u009f]{1,128}$/u.test(input.sellerContext)) throw new Error("BitFS 卖方命中上下文不合法");
     if (!(input.quoteBytes instanceof Uint8Array) || input.quoteBytes.byteLength === 0) throw new Error("BitFS 卖方报价证据不能为空");
     const counterpartyPublicKeyHex = normalizePublicKey(input.counterpartyPublicKeyHex);
     const seedHashHex = normalizeHash(input.seedHashHex);
@@ -122,6 +132,7 @@ export class BitfsSellerProtocol implements BitfsSellerProtocolPort {
           seedHashHex,
           generation,
           ...(runtimeInstanceId === undefined ? {} : { runtimeInstanceId }),
+          ...(input.sellerContext === undefined ? {} : { sellerContext: input.sellerContext }),
           phase: "quoted",
         }, this.deps.nowMs());
       } else {
@@ -133,11 +144,16 @@ export class BitfsSellerProtocol implements BitfsSellerProtocolPort {
         }
         const savedQuote = await this.deps.sessions.getEvidence(input.sessionId, "kind1-quote");
         if (savedQuote && !equalBytes(savedQuote, input.quoteBytes)) throw new Error("BitFS 卖方恢复会话已绑定另一条报价");
+        if (input.sellerContext !== undefined && record.sellerContext !== undefined && input.sellerContext !== record.sellerContext) {
+          throw new Error("BitFS 卖方恢复会话已绑定另一命中上下文");
+        }
         if (record.generation > generation) throw new Error("BitFS 卖方恢复会话 generation 新于当前运行态");
-        if (record.generation !== generation || (runtimeInstanceId !== undefined && record.runtimeInstanceId !== runtimeInstanceId)) {
+        const adoptContext = record.sellerContext === undefined && input.sellerContext !== undefined;
+        if (record.generation !== generation || adoptContext || (runtimeInstanceId !== undefined && record.runtimeInstanceId !== runtimeInstanceId)) {
           record = await this.deps.sessions.update(input.sessionId, record.revision, {
             generation,
             ...(runtimeInstanceId === undefined ? {} : { runtimeInstanceId }),
+            ...(adoptContext ? { sellerContext: input.sellerContext } : {}),
           }, this.deps.nowMs());
         }
       }
@@ -151,7 +167,12 @@ export class BitfsSellerProtocol implements BitfsSellerProtocolPort {
   }
 
   async onFrameSent(sessionId: string, frame: Uint8Array): Promise<void> {
-    const reference = inspectPoolArtifactReference(frame);
+    let reference: ReturnType<typeof inspectPoolArtifactReference>;
+    try {
+      reference = inspectPoolArtifactReference(frame);
+    } catch {
+      return; // 无池引用帧不触发交付回调
+    }
     if (reference.paymentAuthorizationID) await this.deps.onDelivered?.(await this.routePool(sessionId, frame));
   }
 
@@ -166,7 +187,36 @@ export class BitfsSellerProtocol implements BitfsSellerProtocolPort {
   }
 
   private async onFrameNow(input: { sessionId: string; kind: import("bitfs-protocol").WireKind; bytes: Uint8Array }): Promise<BitfsSellerProtocolResult> {
-    input = { ...input, sessionId: await this.routePool(input.sessionId, input.bytes) };
+    // 统一 Kind 5 无授权（零额）请求绑定报价会话本身，不经 routePool 路由；
+    // 带授权请求（含历史布局）仍走池路由。无池会话同样须先接管旧报价会话的
+    // generation/runtime，再处理请求。
+    let poolLessKind5 = false;
+    if (input.kind === 5) {
+      try {
+        const unified = decodeContentRequest(decodeSignedContentRequest(input.bytes).paymentAuthorizationCBOR);
+        poolLessKind5 = !unified.paymentAuthorization && !unified.legacy;
+      } catch { poolLessKind5 = false; }
+    }
+    if (poolLessKind5) {
+      const connection = await this.requiredRecord(input.sessionId);
+      traceBitfs("seller.poolLess.enter", () => ({
+        sessionId: connection.sessionId, phase: connection.phase, role: connection.role,
+        generation: connection.generation, currentGeneration: this.deps.generation(),
+        runtimeMatches: connection.runtimeInstanceId === this.deps.runtimeInstanceId?.(),
+        hasSellerContext: connection.sellerContext !== undefined,
+      }));
+      if (connection.generation !== this.deps.generation()
+        || connection.runtimeInstanceId !== this.deps.runtimeInstanceId?.()) {
+        await this.openSession({ sessionId: connection.sessionId,
+          quoteBytes: await this.requiredEvidence(connection.sessionId, "kind1-quote"),
+          seedHashHex: connection.seedHashHex,
+          counterpartyPublicKeyHex: connection.counterpartyPublicKeyHex,
+          ...(connection.sellerContext === undefined ? {} : { sellerContext: connection.sellerContext }) });
+        traceBitfs("seller.poolLess.adopted", () => ({ sessionId: connection.sessionId }));
+      }
+    } else {
+      input = { ...input, sessionId: await this.routePool(input.sessionId, input.bytes) };
+    }
     let result: BitfsSellerProtocolResult = { type: "none" };
     await this.serial(input.sessionId, async () => {
       const record = await this.requiredRecord(input.sessionId);
@@ -205,7 +255,8 @@ export class BitfsSellerProtocol implements BitfsSellerProtocolPort {
       const id = `seller-pool-${toHex(ref.refundTemplateTxID)}`;
       const quoteBytes = await this.requiredEvidence(connectionId, "kind1-quote");
       await this.openSession({ sessionId: id, quoteBytes, seedHashHex: connection.seedHashHex,
-        counterpartyPublicKeyHex: connection.counterpartyPublicKeyHex });
+        counterpartyPublicKeyHex: connection.counterpartyPublicKeyHex,
+        ...(connection.sellerContext === undefined ? {} : { sellerContext: connection.sellerContext }) });
       record = await this.requiredRecord(id);
     } else if (record.generation !== this.deps.generation() || record.runtimeInstanceId !== this.deps.runtimeInstanceId?.()) {
       // 重启显式接管原日志；只更新运行代际，不重建或迁移 exact 历史。
@@ -300,6 +351,35 @@ export class BitfsSellerProtocol implements BitfsSellerProtocolPort {
         if (savedDelivery) return { type: "send", frames: [savedDelivery] };
         break;
       }
+      // 统一零额路径：无付款授权的请求在报价会话上直接验签、取内容、签署 Kind 6；
+      // 不要求 funded 阶段、不读池证据、不查仲裁容量。金额由协议按实际清单判定。
+      {
+        const unifiedKind5 = decodeContentRequest(decodeSignedContentRequest(input.bytes).paymentAuthorizationCBOR);
+        if (!unifiedKind5.paymentAuthorization && !unifiedKind5.legacy) {
+          const selectedQuote = await findBitfsSellerRequestQuote(this.deps.sessions, record, input.bytes);
+          const quoteRaw = selectedQuote.raw;
+          const content = await this.deps.content.resolve({ quoteRaw, requestRaw: input.bytes, seedHashHex: selectedQuote.seedHashHex,
+            ...(selectedQuote.sellerContext === undefined ? {} : { sellerContext: selectedQuote.sellerContext }) });
+          assertHash(content.authorizationIdHex);
+          const requestName = `kind5-content-request-${content.authorizationIdHex}` as const;
+          const deliveryName = `kind6-content-delivery-${content.authorizationIdHex}` as const;
+          if (record.evidence.includes(deliveryName)) return { type: "send", frames: [await this.requiredEvidence(record.sessionId, deliveryName)] };
+          record = await this.deps.sessions.putEvidence(record.sessionId, record.revision,
+            `kind1-request-quote-${content.authorizationIdHex}`, quoteRaw, this.deps.nowMs());
+          record = await this.deps.sessions.putEvidence(record.sessionId, record.revision, requestName, input.bytes, this.deps.nowMs());
+          const prepared = await prepareSellerDelivery(bitfsWorkflowFacts(this.deps.nowMs()), {
+            quoteRaw,
+            requestRaw: input.bytes,
+            contentPayloads: content.payloads,
+            ...(content.seed === undefined ? {} : { seed: content.seed }),
+          }, this.deps.signer);
+          record = await this.deps.sessions.putEvidence(record.sessionId, record.revision, deliveryName, prepared.outbound.bytes(), this.deps.nowMs());
+          await this.deps.sessions.update(record.sessionId, record.revision, {
+            pendingAuthorizationId: content.authorizationIdHex,
+          }, this.deps.nowMs());
+          return { type: "send", frames: [prepared.outbound.bytes()] };
+        }
+      }
       if (record.phase !== "funded" && record.phase !== "paid") return { type: "close", reason: "state_conflict" };
       const selectedQuote = await findBitfsSellerRequestQuote(this.deps.sessions, record, input.bytes);
       const quoteRaw = selectedQuote.raw;
@@ -309,8 +389,9 @@ export class BitfsSellerProtocol implements BitfsSellerProtocolPort {
       await assertBitfsDeliveryCapacity(pool, summary);
       this.assertCurrent(record);
       record = await this.deps.sessions.putEvidence(record.sessionId, record.revision,
-        `kind1-request-quote-${toHex(summary.paymentAuthorizationID)}`, quoteRaw, this.deps.nowMs());
-      const content = await this.deps.content.resolve({ quoteRaw, pool, requestRaw: input.bytes, seedHashHex: selectedQuote.seedHashHex });
+        `kind1-request-quote-${toHex(summary.contentRequestId)}`, quoteRaw, this.deps.nowMs());
+      const content = await this.deps.content.resolve({ quoteRaw, pool, requestRaw: input.bytes, seedHashHex: selectedQuote.seedHashHex,
+        ...(selectedQuote.sellerContext === undefined ? {} : { sellerContext: selectedQuote.sellerContext }) });
       assertHash(content.authorizationIdHex);
       const requestName = `kind5-content-request-${content.authorizationIdHex}` as const;
       const deliveryName = `kind6-content-delivery-${content.authorizationIdHex}` as const;
@@ -685,9 +766,43 @@ export function createBitfsLocalSellerContentResolver(input: {
     ready: true,
     async resolve(request) {
       const seedHashHex = assertSeedHash(request.seedHashHex);
+      const unified = decodeContentRequest(decodeSignedContentRequest(request.requestRaw).paymentAuthorizationCBOR);
+      if (!unified.paymentAuthorization && !unified.legacy) {
+        // 零额统一路径：读已验证 seed 供金额分类，协议独立判价（必须为零），再读正文块。
+        const peekHashes = unified.contentHashes.map(toHex);
+        const seedForInspect = peekHashes.some((hash) => hash !== seedHashHex)
+          ? await input.content.readSeed(seedHashHex)
+          : undefined;
+        const summary = await inspectSellerDeliveryRequest(
+          bitfsWorkflowFacts(input.nowMs()),
+          { quoteRaw: request.quoteRaw, requestRaw: request.requestRaw, ...(seedForInspect === undefined ? {} : { seed: seedForInspect }) },
+        );
+        const hashes = summary.contentHashes.map(toHex);
+        const blockHashes = hashes.filter((hash) => hash !== seedHashHex);
+        const seed = seedForInspect ?? (hashes.includes(seedHashHex)
+          ? await input.content.readSeed(seedHashHex)
+          : undefined);
+        const blocks = blockHashes.length > 0
+          ? await input.content.readBlocks(seedHashHex, blockHashes)
+          : new Map<string, Uint8Array>();
+        const payloads = hashes.map((hash) => {
+          if (hash === seedHashHex) {
+            if (!seed) throw new Error("BitFS 内容请求 Seed，但本地没有可交付 Seed");
+            return seed.slice();
+          }
+          const payload = blocks.get(hash);
+          if (!payload) throw new Error(`BitFS 内容请求 Block 缺失：${hash}`);
+          return payload.slice();
+        });
+        return {
+          authorizationIdHex: toHex(summary.contentRequestId),
+          payloads,
+          ...(blockHashes.length === 0 || seed === undefined ? {} : { seed: seed.slice() }),
+        };
+      }
       const summary = await inspectSellerDeliveryRequest(
         bitfsWorkflowFacts(input.nowMs(), await input.blockHeight()),
-        { quoteRaw: request.quoteRaw, pool: request.pool, requestRaw: request.requestRaw },
+        { quoteRaw: request.quoteRaw, ...(request.pool === undefined ? {} : { pool: request.pool }), requestRaw: request.requestRaw },
       );
       const hashes = summary.contentHashes.map(toHex);
       const requestsSeed = hashes.includes(seedHashHex);
@@ -708,7 +823,7 @@ export function createBitfsLocalSellerContentResolver(input: {
         return payload.slice();
       });
       return {
-        authorizationIdHex: toHex(summary.paymentAuthorizationID),
+        authorizationIdHex: toHex(summary.contentRequestId),
         payloads,
         ...(blockHashes.length === 0 || seed === undefined ? {} : { seed: seed.slice() }),
       };

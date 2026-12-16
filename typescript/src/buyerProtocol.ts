@@ -5,7 +5,10 @@
 
 import {
   acceptBuyerQuote,
+  decodeContentRequest,
+  decodeSignedContentRequest,
   inspectFileQuoteEvidence,
+  verifyContentDelivery,
   completeBuyerOpening,
   inspectBuyerContentRequest,
   inspectBuyerPool,
@@ -14,7 +17,7 @@ import {
   prepareBuyerCloseArtifact,
   prepareBuyerContentRequest,
   verifyBuyerCompletedCloseArtifact,
-  verifyBuyerDelivery,
+  preparePayment,
   type BuyerPoolEvidence,
   type Signer,
   type WireKind,
@@ -246,7 +249,7 @@ export class BitfsBuyerProtocol {
     await this.serial(input.sessionId, async () => {
       this.deps.assertCurrentContext();
       const record = await this.requiredSession(input.sessionId);
-      if (record.phase !== "funded" || record.pendingAuthorizationId) throw new Error("BitFS 当前池已有未决购买，不能创建另一份授权");
+      if ((record.phase !== "funded" && record.phase !== "quote-selected") || record.pendingAuthorizationId) throw new Error("BitFS 当前池已有未决购买，不能创建另一份授权");
       this.assertDownloadPlan(record);
       const quote = acceptBuyerQuote(bitfsWorkflowFacts(this.deps.nowMs()), input.quoteRaw);
       const seedHash = bytesToHex(quote.terms.seedHash);
@@ -259,10 +262,122 @@ export class BitfsBuyerProtocol {
         ? quote.terms.seedPriceSatoshis
         : id === tail ? quote.terms.tailPriceSatoshis : quote.terms.fullBlockPriceSatoshis), 0n);
       if (actual !== BigInt(input.maxPayment)) throw new Error("BitFS 本次报价费用与内核冻结授权不一致");
-      const outcome = await this.deps.downloadPlan.dispatchContent(input.sessionId, input.contentIds);
+      const outcome = await this.deps.downloadPlan.dispatchContent(input.sessionId, input.contentIds, actual === 0n);
       if (outcome !== "dispatched") throw new Error("BitFS 内核工作与本地内容归属冲突");
-      await this.prepareAndSendRequest({ sessionId: input.sessionId, quoteRaw: input.quoteRaw, contentHashes, seed, stream: input.stream });
+      // 本批金额为零走无池统一路径（不触达费用池证据）；大于零走既有池路径。
+      await this.prepareAndSendRequest({
+        sessionId: input.sessionId, quoteRaw: input.quoteRaw, contentHashes, seed, stream: input.stream,
+        poolLess: actual === 0n
+      });
     });
+  }
+
+  /**
+   * 无池会话只保存采购清单与调度策略，不建立资金记录。
+   * 仅当调度器以 poolId=null 派发零额批次时使用；会话本身与付费池会话共用
+   * 同一 journal/证据/暂存/入库流程，区别仅在于不携带付款授权。
+   */
+  async ensurePoolLessSession(input: { sessionId: string; quoteRaw: Uint8Array }): Promise<void> {
+    await this.serial(input.sessionId, async () => {
+      this.deps.assertCurrentContext();
+      let record = await this.requiredSession(input.sessionId);
+      if (record.evidence.includes("download-plan")) return;
+      if (record.phase !== "quote-selected") throw new Error("BitFS 无池会话状态不允许激活");
+      const quote = acceptBuyerQuote(bitfsWorkflowFacts(this.deps.nowMs()), input.quoteRaw);
+      await this.persistPurchaseManifest(record, {
+        seedHashHex: bytesToHex(quote.terms.seedHash),
+        fileSizeBytes: quote.terms.fileSizeBytes.toString(10),
+        recommendedFilename: quote.terms.recommendedFilename,
+        mediaType: quote.terms.mediaType,
+      });
+      record = await this.requiredSession(record.sessionId);
+      await this.deps.sessions.putEvidence(record.sessionId, record.revision, "download-plan",
+        new TextEncoder().encode(JSON.stringify({ priority: this.deps.selectionPriority })), this.deps.nowMs());
+    });
+  }
+
+  /**
+   * 无池零额交付统一处理：协议验货（无池）→ 先持久化 Kind 6 证据 → 暂存 →
+   * 计划完成 → 通知调度器 → 入库。任一步骤中断后重放同一 Kind 6 均从已保存
+   * 证据继续（暂存覆盖写、计划完成幂等、未决请求在最后清除）。
+   */
+  private async handlePoolLessDelivery(input: {
+    sessionId: string;
+    authorizationId: string;
+    quoteRaw: Uint8Array;
+    rawKind5: Uint8Array;
+    rawKind6: Uint8Array;
+    unified: ReturnType<typeof decodeContentRequest>;
+  }): Promise<void> {
+    const receivedAtMs = monotonicNowMs();
+    const { sessionId, authorizationId } = input;
+    this.assertDownloadPlan(await this.requiredSession(sessionId));
+    const record0 = await this.requiredSession(sessionId);
+    const seedHashHex = record0.seedHashHex;
+    const hashesHex = input.unified.contentHashes.map(bytesToHex);
+    const needsSeed = hashesHex.some(hash => hash !== seedHashHex);
+    const seedStaged = needsSeed ? await this.readStagedSeed(sessionId) : undefined;
+    const verifiedAt = await this.deliveryTime(sessionId, authorizationId);
+    const verified = await verifyContentDelivery(bitfsWorkflowFacts(verifiedAt), {
+      authorization: { rawKind1: input.quoteRaw, rawKind5: input.rawKind5 },
+      deliveryRaw: input.rawKind6,
+      ...(seedStaged === undefined ? {} : { seed: seedStaged }),
+    });
+    this.deps.assertCurrentContext();
+    if (verified.paymentRequired) throw new Error("BitFS 无池请求不应产生付款责任");
+    const deliveryName = `kind6-content-delivery-${authorizationId}` as const;
+    let record = (await this.deps.sessions.get(sessionId)) ?? record0;
+    if (!record.evidence.includes(deliveryName)) {
+      record = await this.deps.sessions.putEvidence(sessionId, record.revision, deliveryName, input.rawKind6, this.deps.nowMs());
+    }
+    await this.saveVerification(sessionId, authorizationId, verifiedAt);
+    for (let index = 0; index < verified.payloads.length; index += 1) {
+      const hashHex = hashesHex[index]!;
+      await this.stageBytes(sessionId, hashHex === seedHashHex ? undefined : hashHex, verified.payloads[index]!);
+    }
+    const isSeedOnly = hashesHex.length === 1 && hashesHex[0] === seedHashHex;
+    if (isSeedOnly) {
+      await this.deps.downloadPlan.completeSeed(sessionId, "0");
+      const blockHashes = await this.getAllBlockHashes(sessionId, seedHashHex);
+      await this.deps.downloadPlan.setBlockHashes(blockHashes);
+    } else {
+      if (hashesHex.includes(seedHashHex)) throw new Error("BitFS 无池 Block 批次不能混入 Seed");
+      await this.deps.downloadPlan.completeBlocks(sessionId, hashesHex.map(blockHashHex => ({ blockHashHex, paidSatoshis: "0" })));
+    }
+    const effectiveBlockBytes = verified.payloads.reduce((sum, payload, index) =>
+      hashesHex[index] === seedHashHex ? sum : sum + payload.byteLength, 0);
+    const startedAtMs = this.contentRequestStartedAtMs.get(sessionId);
+    const startedAt = startedAtMs === undefined ? Math.max(1, receivedAtMs - 1) : Math.max(1, startedAtMs);
+    if (this.deps.dispatchMode) {
+      await this.deps.onDispatchedDelivery?.({
+        sessionId, contentIds: hashesHex, accepted: hashesHex,
+        paidSatoshis: "0", acceptedBlockBytes: effectiveBlockBytes, startedAt, endedAt: receivedAtMs,
+      });
+    }
+    try {
+      await this.deps.onVerifiedDelivery?.({
+        sessionId,
+        authorizationIdHex: authorizationId,
+        effectiveBlockBytes,
+        elapsedMs: Math.max(1, receivedAtMs - startedAt),
+      });
+    } catch { /* 速度样本失败不回滚已验收内容（与付费路径一致）。 */ }
+    this.contentRequestStartedAtMs.delete(sessionId);
+    const downloadPlan = await this.deps.downloadPlan.snapshot();
+    const fileReady = downloadPlan.totalBlockCount !== null && downloadPlan.completedBlockCount === downloadPlan.totalBlockCount;
+    record = (await this.deps.sessions.get(sessionId)) ?? record;
+    if (record.phase === "completed") return;
+    if (fileReady) {
+      const allBlockHashes = await this.getAllBlockHashes(sessionId, seedHashHex);
+      record = await this.deps.sessions.update(sessionId, record.revision, { phase: "content-committing" }, this.deps.nowMs());
+      await this.commitStagedFile(sessionId, seedHashHex, allBlockHashes);
+      try { await this.deps.onContentCommitted?.(seedHashHex); } catch { /* 文件已提交；索引刷新失败不回滚。 */ }
+      record = await this.deps.sessions.update(sessionId, record.revision, { phase: "completed", pendingAuthorizationId: undefined }, this.deps.nowMs());
+      this.progress(sessionId, "completed", "0", downloadPlan.completedBlockCount, allBlockHashes.length, "文件已写入本地");
+      this.deps.onDownloadPlanChanged?.();
+      return;
+    }
+    record = await this.deps.sessions.update(sessionId, record.revision, { phase: "quote-selected", pendingAuthorizationId: undefined }, this.deps.nowMs());
   }
 
   /** Reconcile an exact opening approved by the seller before an interruption. */
@@ -302,12 +417,41 @@ export class BitfsBuyerProtocol {
     });
   }
 
+  /** 已验货的无池请求可以脱离连接恢复，即使上次已完成计划但调度器尚未确认。 */
+  async restoreLocalDelivery(sessionId: string, id: string): Promise<void> {
+    await this.serial(sessionId, async () => {
+      const rawKind5 = await this.requiredEvidence(sessionId, `kind5-content-request-${id}`);
+      const rawKind6 = await this.requiredEvidence(sessionId, `kind6-content-delivery-${id}`);
+      const quoteRaw = await readBitfsRequestQuote(this.deps.sessions, sessionId, id);
+      const unified = decodeContentRequest(decodeSignedContentRequest(rawKind5).paymentAuthorizationCBOR);
+      if (unified.paymentAuthorization) throw new Error("付款授权必须通过原池恢复");
+      await this.handlePoolLessDelivery({sessionId, authorizationId: id, quoteRaw, rawKind5, rawKind6, unified});
+    });
+  }
+
   /** Replay the saved purchase authorization byte for byte. */
-  async replayDispatchedRequest(input: { sessionId: string; stream: BitfsBuyerStream }): Promise<boolean> {
+  async replayDispatchedRequest(input: { sessionId: string; stream: BitfsBuyerStream; contentIds?: string[] }): Promise<boolean> {
     let sent = false;
     await this.serial(input.sessionId, async () => {
-      const record = await this.requiredSession(input.sessionId);
+      let record = await this.requiredSession(input.sessionId);
+      if (!record.pendingAuthorizationId && input.contentIds && record.evidence.some(name => name.startsWith("kind7-payment-update-"))) {
+        // 计划可能已完成但内核尚未确认。只重放同一池、同一有序批次的最后一笔付款。
+        const id = (await this.readCurrentPoolState(input.sessionId)).authorizationIdHex;
+        if (id && record.evidence.includes(`delivery-verified-at-${id}`)) {
+          const raw = await this.requiredEvidence(input.sessionId, `kind5-content-request-${id}`);
+          const hashes = decodeContentRequest(decodeSignedContentRequest(raw).paymentAuthorizationCBOR).contentHashes.map(bytesToHex);
+          if (hashes.length === input.contentIds.length && hashes.every((hash, i) => hash === input.contentIds![i])) {
+            record = await this.deps.sessions.update(input.sessionId, record.revision, { pendingAuthorizationId: id }, this.deps.nowMs());
+          }
+        }
+      }
       if (!record.pendingAuthorizationId) return;
+      const local = await this.deps.sessions.getEvidence(input.sessionId, `kind6-content-delivery-${record.pendingAuthorizationId}`);
+      if (local) {
+        await this.handleContentDelivery(input.sessionId, 6, local, input.stream);
+        sent = true;
+        return;
+      }
       const bytes = await this.requiredEvidence(input.sessionId, `kind5-content-request-${record.pendingAuthorizationId}`);
       this.deps.assertCurrentContext();
       this.contentRequestStartedAtMs.set(input.sessionId, monotonicNowMs());
@@ -802,6 +946,18 @@ export class BitfsBuyerProtocol {
     this.deps.onDownloadPlanChanged?.();
   }
 
+  private async deliveryTime(sessionId: string, id: string): Promise<number> {
+    const saved = await this.deps.sessions.getEvidence(sessionId, `delivery-verified-at-${id}`);
+    return saved ? Number(new TextDecoder().decode(saved)) : this.deps.nowMs();
+  }
+
+  private async saveVerification(sessionId: string, id: string, at: number): Promise<void> {
+    const record = await this.requiredSession(sessionId);
+    const name = `delivery-verified-at-${id}` as const;
+    if (!record.evidence.includes(name)) await this.deps.sessions.putEvidence(sessionId, record.revision, name,
+      new TextEncoder().encode(String(at)), this.deps.nowMs());
+  }
+
   private async handleContentDelivery(sessionId: string, _kind: WireKind, rawKind6: Uint8Array, stream: BitfsBuyerStream): Promise<void> {
     const contentReceivedAtMs = monotonicNowMs();
     let record = await this.requiredSession(sessionId);
@@ -813,15 +969,15 @@ export class BitfsBuyerProtocol {
       const priorRaw = await this.requiredEvidence(sessionId, `kind6-content-delivery-${priorAuthorizationId}`);
       if (!equal(priorRaw, rawKind6)) throw new Error("BitFS Kind 6 与已保存交付不一致");
       const priorPayment = await this.deps.sessions.getEvidence(sessionId, `kind7-payment-update-${priorAuthorizationId}`);
-      if (priorPayment) {
+      if (priorPayment && priorAuthorizationId !== record.pendingAuthorizationId) {
         await stream.send(priorPayment);
         return;
       }
+      if (record.phase === "completed") return;
+      if (!record.pendingAuthorizationId && record.evidence.includes(`delivery-verified-at-${priorAuthorizationId}`)) return;
       if (priorAuthorizationId !== record.pendingAuthorizationId) {
         throw new Error("历史 Kind 6 缺少已保存 Kind 7，不能覆盖当前付款授权");
       }
-      // Kind 6 只会在 SDK 完成验货和签名后落盘。若进程恰好在保存 Kind 7
-      // 前退出，下面重放 SDK 步骤时 signer journal 会返回同一份已保存签名。
     }
     const authorizationId = record.pendingAuthorizationId;
     if (!authorizationId) throw new Error("收到 Kind 6，但当前会话没有待验收的 Kind 5");
@@ -832,35 +988,37 @@ export class BitfsBuyerProtocol {
     const savedDelivery = await this.deps.sessions.getEvidence(sessionId, deliveryName);
     if (savedPayment) {
       if (!savedDelivery || !equal(savedDelivery, rawKind6)) throw new Error("同一内容授权收到不同 Kind 6，已拒绝替换已验货证据");
-      await stream.send(savedPayment);
-      return;
     }
     this.assertDownloadPlan(record);
     const rawKind5 = await this.requiredEvidence(sessionId, requestName);
     const quoteRaw = await readBitfsRequestQuote(this.deps.sessions, sessionId, authorizationId);
-    const pool = await this.readCurrentPool(sessionId);
-    const kind5Summary = await this.inspectKind5({ quoteRaw, pool, rawKind5 });
+    // 统一零额路径：已保存 Kind 5 不带付款授权时走无池验货/暂存/入库，
+    // 与带池路径共用证据命名、计划完成、调度通知与提交流程。
+    const unifiedPeek = decodeContentRequest(decodeSignedContentRequest(rawKind5).paymentAuthorizationCBOR);
+    if (!unifiedPeek.paymentAuthorization && !unifiedPeek.legacy) {
+      await this.handlePoolLessDelivery({
+        sessionId, authorizationId, quoteRaw, rawKind5, rawKind6: rawKind6, unified: unifiedPeek
+      });
+      return;
+    }
+    const pool = await this.readCurrentPool(sessionId, savedPayment ? authorizationId : undefined);
+    const verifiedAt = await this.deliveryTime(sessionId, authorizationId);
+    const kind5Summary = await this.inspectKind5({ quoteRaw, pool, rawKind5, verifiedAt });
     if (kind5Summary.authorizationIdHex !== authorizationId) throw new Error("Kind 5 授权编号与会话待处理编号不一致");
-    const quote = acceptBuyerQuote(bitfsWorkflowFacts(this.deps.nowMs()), quoteRaw);
+    const quote = acceptBuyerQuote(bitfsWorkflowFacts(verifiedAt), quoteRaw);
     const seedHashHex = bytesToHex(quote.terms.seedHash);
     const needsStagedSeed = kind5Summary.contentHashes.some((hash) => bytesToHex(hash) !== seedHashHex);
     const seedStaged = needsStagedSeed ? await this.readStagedSeed(sessionId) : undefined;
-    const result = await verifyBuyerDelivery(await this.facts(), {
+    const evidence = {
       authorization: { rawKind1: quoteRaw, rawKind5 },
       pool,
       deliveryRaw: rawKind6,
       ...(needsStagedSeed && seedStaged ? { seed: seedStaged } : {}),
-    }, createJournaledBitfsBuyerSigner({
-      sessions: this.deps.sessions,
-      sessionId,
-      signer: this.deps.signer,
-      family: "kind7-payment",
-      authorizationIdHex: authorizationId,
-      assertCurrentContext: this.deps.assertCurrentContext,
-      nowMs: this.deps.nowMs,
-      onError: this.deps.onSignerError,
-    }));
+    };
+    const result = await verifyContentDelivery(await this.facts(verifiedAt), evidence);
     this.deps.assertCurrentContext();
+    if (!savedDelivery) await this.deps.sessions.putEvidence(sessionId, record.revision, deliveryName, rawKind6, this.deps.nowMs());
+    await this.saveVerification(sessionId, authorizationId, verifiedAt);
     const expectedPayloads = kind5Summary.contentHashes;
     if (result.payloads.length !== expectedPayloads.length) throw new Error("Kind 6 payload 数量与 Kind 5 不一致");
     const effectiveBlockBytes = expectedPayloads.reduce((sum, hash, index) =>
@@ -873,14 +1031,23 @@ export class BitfsBuyerProtocol {
       const hashHex = bytesToHex(expectedPayloads[index]!);
       await this.stageBytes(sessionId, hashHex === seedHashHex ? undefined : hashHex, result.payloads[index]!);
     }
-    record = (await this.deps.sessions.get(sessionId)) ?? record;
-    const deliveryCommit = await this.deps.sessions.putEvidence(sessionId, record.revision, deliveryName, rawKind6, this.deps.nowMs());
-    record = await this.deps.sessions.putEvidence(sessionId, deliveryCommit.revision, paymentName, result.outbound.bytes(), this.deps.nowMs());
+    const payment = savedPayment ?? (await preparePayment(await this.facts(), { ...evidence, verified: result }, createJournaledBitfsBuyerSigner({
+      sessions: this.deps.sessions,
+      sessionId,
+      signer: this.deps.signer,
+      family: "kind7-payment",
+      authorizationIdHex: authorizationId,
+      assertCurrentContext: this.deps.assertCurrentContext,
+      nowMs: this.deps.nowMs,
+      onError: this.deps.onSignerError,
+    }))).bytes();
+    record = await this.requiredSession(sessionId);
+    if (!savedPayment) record = await this.deps.sessions.putEvidence(sessionId, record.revision, paymentName, payment, this.deps.nowMs());
 
     const allBlockHashes = await this.getAllBlockHashes(sessionId, seedHashHex);
     const beforePayment = await this.countCompletedBlocks();
     this.deps.assertCurrentContext();
-    await stream.send(result.outbound.bytes());
+    await stream.send(payment);
     this.progress(sessionId, "payment-unknown", this.readOpeningAmount(sessionId), beforePayment, allBlockHashes.length, "已发送买方付款签名，继续池内递进");
     const settlement = await this.completeSharedPayment({ sessionId, quote, summary: kind5Summary, pool });
     if (this.deps.dispatchMode) {
@@ -1050,22 +1217,16 @@ export class BitfsBuyerProtocol {
       "关池结果待处理，已保存原付款与关池证据");
   }
 
-  private async prepareAndSendRequest(input: { sessionId: string; quoteRaw?: Uint8Array; contentHashes: Uint8Array[]; seed?: Uint8Array; stream: BitfsBuyerStream }): Promise<void> {
+  private async prepareAndSendRequest(input: { sessionId: string; quoteRaw?: Uint8Array; contentHashes: Uint8Array[]; seed?: Uint8Array; stream: BitfsBuyerStream; poolLess?: boolean }): Promise<void> {
     this.deps.assertCurrentContext();
     const quoteRaw = input.quoteRaw ?? await this.requiredEvidence(input.sessionId, "kind1-quote");
     const quote = acceptBuyerQuote(bitfsWorkflowFacts(this.deps.nowMs()), quoteRaw);
-    const pool = await this.readCurrentPool(input.sessionId);
+    const pool = input.poolLess ? undefined : await this.readCurrentPool(input.sessionId);
     const nowSeconds = BigInt(Math.floor(this.deps.nowMs() / 1_000));
     const expiry = quote.terms.quoteExpiresAtUnixSeconds;
     const deliveryDeadline = nowSeconds + 60n < expiry ? nowSeconds + 60n : expiry;
     if (deliveryDeadline <= nowSeconds) throw new Error("卖方报价已过期，BitFS 不会继续签署付款授权");
-    const prepared = await prepareBuyerContentRequest(await this.facts(), {
-      quoteRaw,
-      pool,
-      contentHashes: input.contentHashes,
-      deliveryDeadline,
-      ...(input.seed === undefined ? {} : { seed: input.seed }),
-    }, createJournaledBitfsBuyerSigner({
+    const requestSigner = input.poolLess ? this.deps.signer : createJournaledBitfsBuyerSigner({
       sessions: this.deps.sessions,
       sessionId: input.sessionId,
       signer: this.deps.signer,
@@ -1073,14 +1234,23 @@ export class BitfsBuyerProtocol {
       assertCurrentContext: this.deps.assertCurrentContext,
       nowMs: this.deps.nowMs,
       onError: this.deps.onSignerError,
-    }));
-    let latestRecord = await this.requiredSession(input.sessionId);
-    const summary = await inspectBuyerContentRequest(await this.facts(), {
-      quoteRaw,
-      pool,
-      requestRaw: prepared.outbound.bytes(),
     });
-    const authorizationIdHex = bytesToHex(summary.paymentAuthorizationID);
+    const facts = pool ? await this.facts() : bitfsWorkflowFacts(this.deps.nowMs());
+    const prepared = await prepareBuyerContentRequest(facts, {
+      quoteRaw,
+      ...(pool === undefined ? {} : { pool }),
+      contentHashes: input.contentHashes,
+      deliveryDeadline,
+      ...(input.seed === undefined ? {} : { seed: input.seed }),
+    }, requestSigner);
+    let latestRecord = await this.requiredSession(input.sessionId);
+    const summary = await inspectBuyerContentRequest(facts, {
+      quoteRaw,
+      ...(pool === undefined ? {} : { pool }),
+      requestRaw: prepared.outbound.bytes(),
+      ...(input.seed === undefined ? {} : { seed: input.seed }),
+    });
+    const authorizationIdHex = bytesToHex(summary.contentRequestId);
     latestRecord = await this.deps.sessions.putEvidence(input.sessionId, latestRecord.revision,
       `kind1-request-quote-${authorizationIdHex}`, quoteRaw, this.deps.nowMs());
     const name = `kind5-content-request-${authorizationIdHex}` as const;
@@ -1170,8 +1340,11 @@ export class BitfsBuyerProtocol {
       pool: input.pool,
       requestRaw: input.rawKind5,
     });
+    if (summary.paymentSequence === undefined || summary.sellerAmountAfterSatoshis === undefined) {
+      throw new Error("BitFS 带授权请求缺少付款序号或累计金额");
+    }
     return {
-      authorizationIdHex: bytesToHex(summary.paymentAuthorizationID),
+      authorizationIdHex: bytesToHex(summary.contentRequestId),
       contentHashes: summary.contentHashes.map((hash) => hash.slice()),
       paymentSequence: summary.paymentSequence,
       sellerAmountAfterSatoshis: summary.sellerAmountAfterSatoshis.toString(10),

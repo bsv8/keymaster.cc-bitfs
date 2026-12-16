@@ -5,10 +5,12 @@ package host
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -82,6 +84,8 @@ type BuyerPorts struct {
 	// Feed delivers one scheduler fact; it may advance the kernel and
 	// execute follow-up commands synchronously.
 	Feed func(event scheduler.Event) error
+	// RequestState checks ownership again after network I/O, outside StateMu.
+	RequestState func(context.Context, string) (string, error)
 	// Settle confirms a command once its execution fact is persisted.
 	Settle func(commandID string) error
 	// Now returns scheduler milliseconds; defaults to the wall clock.
@@ -134,6 +138,14 @@ func (p *BuyerPorts) validate() error {
 		return errors.New("host: valid exec id is required")
 	}
 	return nil
+}
+
+// poolIDOrEmpty 返回命令绑定的费用池 ID；无池（零额）命令返回空串。
+func poolIDOrEmpty(command scheduler.Command) string {
+	if command.PoolID == nil {
+		return ""
+	}
+	return *command.PoolID
 }
 
 func (p *BuyerPorts) peerForSession(sessionID string) (Peer, error) {
@@ -232,7 +244,7 @@ func (p *BuyerPorts) OpenPool(ctx context.Context, command scheduler.Command) er
 	if err := p.validate(); err != nil {
 		return err
 	}
-	poolID := p.xpool(command.PoolID)
+	poolID := p.xpool(poolIDOrEmpty(command))
 	amount, err := positiveSats(command.Amount)
 	if err != nil {
 		return fmt.Errorf("host: open command amount: %w", err)
@@ -245,6 +257,10 @@ func (p *BuyerPorts) OpenPool(ctx context.Context, command scheduler.Command) er
 		return errors.New("host: quote source is required")
 	}
 	record, err := p.Quotes.Quote(ctx, command.SellerID, command.SessionID)
+	if err == nil && record.ArbiterPublicKey == (protocol.PublicKey{}) {
+		err = errors.New("host: positive batch requires a trusted arbiter")
+		p.noteError(command, err)
+	}
 	if err == nil {
 		// Remember the seller's recommended filename for finalization.
 		if verified, verifyErr := buyer.AcceptQuote(p.Task.Facts(), record.QuoteRaw); verifyErr == nil {
@@ -307,17 +323,17 @@ func (p *BuyerPorts) OpenPool(ctx context.Context, command scheduler.Command) er
 	if err != nil {
 		// The funding transaction may already be in flight: report an unknown
 		// result instead of pretending it was released.
-		return p.unknown(command, command.PoolID)
+		return p.unknown(command, poolIDOrEmpty(command))
 	}
 	if err := peer.Funding(ctx, poolID, completion.Kind4); err != nil {
 		// The pool is open on chain but the seller did not acknowledge it;
 		// never silently continue as if the session existed.
-		return p.unknown(command, command.PoolID)
+		return p.unknown(command, poolIDOrEmpty(command))
 	}
 	actualOpeningFee := strconv.FormatUint(preparation.Funding.Fee, 10)
-	if err := p.emit("opened-"+command.PoolID, scheduler.Event{
+	if err := p.emit("opened-"+poolIDOrEmpty(command), scheduler.Event{
 		Type:             "opened",
-		PoolID:           command.PoolID,
+		PoolID:           poolIDOrEmpty(command),
 		CommandID:        command.CommandID,
 		ActualOpeningFee: &actualOpeningFee,
 	}); err != nil {
@@ -327,9 +343,9 @@ func (p *BuyerPorts) OpenPool(ctx context.Context, command scheduler.Command) er
 }
 
 func (p *BuyerPorts) openFailed(command scheduler.Command, released bool, reason string) error {
-	if err := p.emit("open-failed-"+command.PoolID+"-"+reason, scheduler.Event{
+	if err := p.emit("open-failed-"+poolIDOrEmpty(command)+"-"+reason, scheduler.Event{
 		Type:              "open-failed",
-		PoolID:            command.PoolID,
+		PoolID:            poolIDOrEmpty(command),
 		CommandID:         command.CommandID,
 		Released:          &released,
 		InsufficientFunds: reason == "insufficient-funds",
@@ -340,8 +356,7 @@ func (p *BuyerPorts) openFailed(command scheduler.Command, released bool, reason
 }
 
 // DispatchDownload requests one content batch: exact Kind 5 -> seller Kind 6
-// -> verification and local payment journal, then stages the payloads for
-// file assembly. Payments are never broadcast.
+// -> verification, durable staging, then the local payment journal. Payments are never broadcast.
 //
 // The port is idempotent: a batch whose rounds are already journaled only
 // re-emits the delivery fact, and a payment-update send failure never turns a
@@ -357,7 +372,10 @@ func (p *BuyerPorts) DispatchDownload(ctx context.Context, command scheduler.Com
 	if err := p.validate(); err != nil {
 		return err
 	}
-	poolID := p.xpool(command.PoolID)
+	if command.PoolID == nil {
+		return p.dispatchPoolLess(ctx, command)
+	}
+	poolID := p.xpool(poolIDOrEmpty(command))
 	peer, err := p.peerForPool(poolID)
 	if err != nil {
 		return p.downloadRejected(command, err, false, "peer")
@@ -433,7 +451,10 @@ func (p *BuyerPorts) DispatchDownload(ctx context.Context, command scheduler.Com
 	// 新命令按请求自己的报价取证，池元数据仅保留开池时的原始归属。
 	// 没有Quote的历史outbox仍使用其原始报价，绝不替换为最新条款。
 	quoteRaw, err := meta.QuoteRaw()
-	if command.Quote != nil {
+	var pendingDeadline int64
+	if pendingAtStart {
+		quoteRaw, pendingDeadline, err = bitfs.PendingRequestTerms(p.Task.Store, meta, pending)
+	} else if command.Quote != nil {
 		if p.Quotes == nil {
 			unlock()
 			return p.downloadRejected(command, errors.New("host: request quote source unavailable"), !pendingAtStart, "quote")
@@ -500,6 +521,9 @@ func (p *BuyerPorts) DispatchDownload(ctx context.Context, command scheduler.Com
 	// scheduler's event times are monotonic milliseconds.
 	nowUnix := p.Task.Facts().Now.Unix()
 	deadline := nowUnix + deliveryDeadlineSeconds
+	if pendingAtStart {
+		deadline = pendingDeadline
+	}
 	if expires := verified.Terms().QuoteExpiresAtUnixSeconds; deadline > expires {
 		deadline = expires
 	}
@@ -619,6 +643,145 @@ func (p *BuyerPorts) DispatchDownload(ctx context.Context, command scheduler.Com
 	return p.emitDeliveryAndSettle(command, started, p.acceptedBlockBytes(command, result.Payloads))
 }
 
+// dispatchPoolLess runs one zero-amount unified round without any fee pool:
+// the protocol independently verifies the batch amount is zero, the exact
+// Kind 5 is persisted before sending, and the verified Kind 6 is staged
+// without a payment journal or Kind 7. No funding capability is required.
+func (p *BuyerPorts) dispatchPoolLess(ctx context.Context, command scheduler.Command) error {
+	started := p.now()
+	// 调度请求与已签 Kind 5 一一绑定，恢复优先补齐已验货批次。
+	requestPath := fmt.Sprintf("requests/%x.bin", sha256.Sum256([]byte(p.ExecID+"/"+command.RequestID)))
+	saved, err := p.Task.Store.Load(requestPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if len(saved) > 0 {
+		unlock := p.lockState()
+		result, err := p.Task.ResumeVerifiedDelivery(ctx, saved)
+		if err == nil && result != nil {
+			if _, commitErr := p.completeFileIfReadyLocked(ctx); commitErr != nil {
+				p.noteError(command, commitErr)
+			}
+		}
+		unlock()
+		if err != nil {
+			return err
+		}
+		if result != nil {
+			return p.emitDeliveryAndSettle(command, started, p.acceptedBlockBytes(command, result.Payloads))
+		}
+	}
+	peer, err := p.peerForSession(command.Quote.SessionID)
+	if err != nil {
+		return p.downloadRejected(command, err, true, "peer")
+	}
+	if p.Quotes == nil {
+		return p.downloadRejected(command, errors.New("host: request quote source unavailable"), true, "quote")
+	}
+	record, err := p.Quotes.Quote(ctx, command.Quote.SellerID, command.Quote.SessionID)
+	if err != nil {
+		return p.downloadRejected(command, err, true, "quote")
+	}
+	facts := protocol.Facts{Now: time.Now()}
+	verified, err := buyer.AcceptQuote(facts, record.QuoteRaw)
+	if err != nil {
+		return p.downloadRejected(command, err, true, "quote-expired")
+	}
+	hashes := make([][]byte, 0, len(command.ContentIDs))
+	seedOnly := true
+	for _, id := range command.ContentIDs {
+		hash, err := hex.DecodeString(id)
+		if err != nil || len(hash) != 32 {
+			return fmt.Errorf("host: content id %q is not a 32-byte hash", id)
+		}
+		hashes = append(hashes, hash)
+		if id != p.SeedHashHex {
+			seedOnly = false
+		}
+	}
+	var seed []byte
+	if !seedOnly {
+		seed, err = p.Task.Store.Load("staging/seed")
+		if err != nil {
+			return p.downloadRejected(command, err, true, "seed")
+		}
+	}
+	actualPrice, priceErr := content.ContentHashesPriceSatoshis(ctx, verified.Terms(), hashes, seed)
+	if priceErr != nil {
+		return p.downloadRejected(command, priceErr, true, "prices")
+	}
+	expectedPrice, priceErr := paidForBatch(command, command.ContentIDs)
+	if priceErr != nil || !expectedPrice.IsUint64() || expectedPrice.Uint64() != actualPrice {
+		return p.downloadRejected(command, errors.New("host: request quote and approved content prices disagree"), true, "prices")
+	}
+	if actualPrice != 0 {
+		return p.downloadRejected(command, errors.New("host: pool-less dispatch requires a zero-amount batch"), false, "prices")
+	}
+	nowUnix := facts.Now.Unix()
+	deadline := nowUnix + deliveryDeadlineSeconds
+	if expires := verified.Terms().QuoteExpiresAtUnixSeconds; deadline > expires {
+		deadline = expires
+	}
+	if deadline <= nowUnix {
+		return p.downloadRejected(command, errors.New("host: delivery deadline already passed"), true, "deadline")
+	}
+	if len(saved) == 0 {
+		request, err := p.Task.PrepareContentRequest(ctx, bitfs.ContentRequestInput{
+			QuoteRaw:         record.QuoteRaw,
+			ContentHashes:    hashes,
+			DeliveryDeadline: content.UnixSeconds(deadline),
+			Seed:             seed,
+		})
+		if err != nil {
+			return p.downloadRejected(command, err, true, "prepare")
+		}
+		saved = request.Kind5
+		if err := p.Task.Store.SaveExact(requestPath, saved); err != nil {
+			return err
+		}
+	}
+	kind6, err := peer.Deliver(ctx, command.RequestID, saved)
+	if err != nil {
+		return p.downloadRejected(command, err, true, "deliver")
+	}
+	if p.RequestState != nil {
+		state, err := p.RequestState(ctx, command.RequestID)
+		if err != nil {
+			return err
+		}
+		if state == "rejected" || state == "settled" {
+			return p.settle(command.CommandID)
+		}
+	}
+	unlock := p.lockState()
+	result, err := p.Task.CompleteDelivery(ctx, bitfs.DeliveryInput{
+		PoolID: "",
+		Kind5:  saved,
+		Kind6:  kind6,
+		Seed:   seed,
+	})
+	if err != nil {
+		recovered, recoveryErr := p.Task.ResumeVerifiedDelivery(ctx, saved)
+		if recoveryErr != nil {
+			unlock()
+			return recoveryErr
+		}
+		if recovered == nil {
+			unlock()
+			return p.downloadRejected(command, err, true, "delivery")
+		}
+		result = recovered
+	}
+	if _, err := p.completeFileIfReadyLocked(ctx); err != nil {
+		p.noteError(command, err)
+	}
+	unlock()
+	if result.PaymentRequired {
+		return p.downloadRejected(command, errors.New("host: pool-less delivery unexpectedly requires payment"), false, "delivery")
+	}
+	return p.emitDeliveryAndSettle(command, started, p.acceptedBlockBytes(command, result.Payloads))
+}
+
 // acceptedBlockBytes sums verified block payload lengths for the accepted batch
 // (index-aligned with command.ContentIDs), excluding the seed and counting
 // each unique purchase once. Payloads are already hash-verified at this point.
@@ -728,7 +891,7 @@ func (p *BuyerPorts) ClosePool(ctx context.Context, command scheduler.Command) e
 	if err := p.validate(); err != nil {
 		return err
 	}
-	poolID := p.xpool(command.PoolID)
+	poolID := p.xpool(poolIDOrEmpty(command))
 	peer, err := p.peerForPool(poolID)
 	if err != nil {
 		return p.closeUnknown(command, err)
@@ -853,18 +1016,18 @@ func (p *BuyerPorts) ClosePool(ctx context.Context, command scheduler.Command) e
 	}
 	returned := poolRecord.Amount - spent - poolRecord.Committed
 	unlock()
-	if err := p.emit("closed-"+command.PoolID, scheduler.Event{
+	if err := p.emit("closed-"+poolIDOrEmpty(command), scheduler.Event{
 		Type:      "closed",
-		PoolID:    command.PoolID,
+		PoolID:    poolIDOrEmpty(command),
 		CommandID: command.CommandID,
 		Returned:  new(big.Int).SetUint64(returned).String(),
 		Spent:     new(big.Int).SetUint64(spent).String(),
 	}); err != nil {
 		return err
 	}
-	if err := p.emit("refund-"+command.PoolID, scheduler.Event{
+	if err := p.emit("refund-"+poolIDOrEmpty(command), scheduler.Event{
 		Type:   "refund-available",
-		PoolID: command.PoolID,
+		PoolID: poolIDOrEmpty(command),
 	}); err != nil {
 		return err
 	}
@@ -873,7 +1036,7 @@ func (p *BuyerPorts) ClosePool(ctx context.Context, command scheduler.Command) e
 
 func (p *BuyerPorts) closeUnknown(command scheduler.Command, cause error) error {
 	p.noteError(command, cause)
-	return p.unknown(command, command.PoolID)
+	return p.unknown(command, poolIDOrEmpty(command))
 }
 
 // refundLockHeight derives the block-height refund lock: current height plus
@@ -937,18 +1100,18 @@ func (p *BuyerPorts) emitClosedFromLedger(command scheduler.Command, poolRecord 
 	}
 	spent := poolRecord.Amount - outputs
 	returned := poolRecord.Amount - spent - poolRecord.Committed
-	if err := p.emit("closed-"+command.PoolID, scheduler.Event{
+	if err := p.emit("closed-"+poolIDOrEmpty(command), scheduler.Event{
 		Type:      "closed",
-		PoolID:    command.PoolID,
+		PoolID:    poolIDOrEmpty(command),
 		CommandID: command.CommandID,
 		Returned:  new(big.Int).SetUint64(returned).String(),
 		Spent:     new(big.Int).SetUint64(spent).String(),
 	}); err != nil {
 		return err
 	}
-	if err := p.emit("refund-"+command.PoolID, scheduler.Event{
+	if err := p.emit("refund-"+poolIDOrEmpty(command), scheduler.Event{
 		Type:   "refund-available",
-		PoolID: command.PoolID,
+		PoolID: poolIDOrEmpty(command),
 	}); err != nil {
 		return err
 	}

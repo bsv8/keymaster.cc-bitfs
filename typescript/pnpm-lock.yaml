@@ -42,8 +42,8 @@ importers:
         specifier: 0.3.2
         version: 0.3.2
       bitfs-protocol:
-        specifier: 0.7.2
-        version: 0.7.2
+        specifier: 0.8.0
+        version: 0.8.0
       bsv8-channel-protocol:
         specifier: 0.6.0
         version: 0.6.0
@@ -51,8 +51,8 @@ importers:
         specifier: 5.1.6
         version: 5.1.6
       keymaster-trade-scheduler:
-        specifier: 0.4.2
-        version: 0.4.2
+        specifier: 0.5.0
+        version: 0.5.0
       keymaster-utxo-manager:
         specifier: 0.7.0
         version: 0.7.0
@@ -349,8 +349,8 @@ packages:
   bitcoin-libp2p@0.3.2:
     resolution: {integrity: sha512-5d/u7zFVYlEhRhLH01+XL7uB/W2VvCbsclto8KV0095LycQNVasPv4YSEngxNvt68KLUKhWUDLphl4D/nZ4OpA==}
 
-  bitfs-protocol@0.7.2:
-    resolution: {integrity: sha512-rfyZPe+M0ckj/S9xMyGMyFRxHukZ8Kez+eLjSKeZ96CTlb8TvGJ3jhJKvncJG3IxQTDA4IslUbtuZz1ypUlg9A==}
+  bitfs-protocol@0.8.0:
+    resolution: {integrity: sha512-b7Pvwsdwht1aknhjvWnqcxVEWr0wjX3fRViRVBfX0GhmZi1fifq/lKt1FkUBeM+RfLHE/bc8PWCX22EsYEK7Ig==}
 
   bsv8-channel-protocol@0.6.0:
     resolution: {integrity: sha512-BswoqVkrKLPkRUxzb/aAW2QILJm3Io5tznxJtIGzM/cJCgskCErNmvHlNiZqI8Tp7a+DAkPOSpf6ux8GxUPsxQ==}
@@ -459,8 +459,8 @@ packages:
     resolution: {integrity: sha512-/74xS1It1qMd2M6atx9gwCefhjHhXWjHUgV4MX018JuKEe6LcwNj6ryHxXeozqf3PpnK7CzXMyh1Whbm9kGVVQ==}
     engines: {node: '>=18.0.0'}
 
-  keymaster-trade-scheduler@0.4.2:
-    resolution: {integrity: sha512-LiiL1umSjYIbm/5f+bJy2H57sWkguUhKKw8V2l8+0WVEDn0JsPjmMDjVwz3acnjzFzAKGDMb9SFw63x4gJngOQ==}
+  keymaster-trade-scheduler@0.5.0:
+    resolution: {integrity: sha512-VGBXH8g0mQFeDIWmJUkMJKoCONqsmeBPaXw7M3sV65F5EPxW0LYG2vlWqj9yGggSOv/0PXIg7Ar0zADi50O2vQ==}
 
   keymaster-utxo-manager@0.7.0:
     resolution: {integrity: sha512-/AhOUaiwybJ33Ao+TFvgJtaiCIU08jO9lfNNyRV3dGCIlprQ6Qe91mKlBVXQFGZwW7MIBXPk6VoCnCCL1E9Ohg==}
@@ -1176,7 +1176,7 @@ snapshots:
       - react-native-webrtc
       - utf-8-validate
 
-  bitfs-protocol@0.7.2:
+  bitfs-protocol@0.8.0:
     dependencies:
       '@bsv/sdk': 2.0.5
       '@noble/curves': 2.0.1
@@ -1334,7 +1334,7 @@ snapshots:
     dependencies:
       '@bsv/sdk': 2.1.7
 
-  keymaster-trade-scheduler@0.4.2: {}
+  keymaster-trade-scheduler@0.5.0: {}
 
   keymaster-utxo-manager@0.7.0: {}
 

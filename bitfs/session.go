@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -72,15 +73,14 @@ type PurchaseResult struct {
 // RunPurchase drives the buyer side of one session: quote, opening, seed,
 // blocks, close and file assembly.
 func (t *BuyerTask) RunPurchase(ctx context.Context, session PurchaseSession, options PurchaseOptions) (*PurchaseResult, error) {
-	if t.Wallet == nil || t.Ledger == nil || t.Store == nil || t.Signer == nil || t.Facts == nil {
-		return nil, errors.New("bitfs: wallet, ledger, store, signer and facts are required")
+	if t.Store == nil || t.Signer == nil || t.Facts == nil {
+		return nil, errors.New("bitfs: store, signer and facts are required")
 	}
 	if session == nil {
 		return nil, errors.New("bitfs: session is required")
 	}
-	if options.PoolID == "" {
-		return nil, errors.New("bitfs: pool id is required")
-	}
+	// 钱包、账本与费用池依赖延迟到首个正额批次：全部零额时不要求
+	// PoolID、仲裁方、链高度或任何资金能力（协议层逐批金额独立判定）。
 	quoteArtifact, err := session.Read()
 	if err != nil {
 		return nil, fmt.Errorf("bitfs: read quote: %w", err)
@@ -119,68 +119,85 @@ func (t *BuyerTask) RunPurchase(ctx context.Context, session PurchaseSession, op
 		})
 	}
 	arbiters := verified.SupportedArbiterPublicKeys()
-	if len(arbiters) == 0 {
-		return nil, errors.New("bitfs: quote offers no arbiter")
-	}
-	var arbiter protocol.PublicKey
-	if !options.Resume {
-		if options.Arbitration == nil {
-			return nil, errors.New("bitfs: arbitration resolver required for a new pool")
-		}
-		arbiter, err = options.Arbitration.Select(ctx, arbiters)
-		if err != nil {
-			return nil, fmt.Errorf("bitfs: arbiter selection: %w", err)
-		}
-	}
 	sellerPublicKey, err := protocol.PublicKeyFromBytes(verified.SellerPublicKey())
 	if err != nil {
 		return nil, fmt.Errorf("bitfs: invalid seller key: %w", err)
 	}
-	amount := options.PoolAmountSatoshis
-	if !options.Resume {
-		minerFee, err := PoolSettlementFee(t.Signer.PublicKey(), sellerPublicKey, arbiter, t.MinerFeeRate)
-		if err != nil {
-			return nil, err
-		}
-		minimum, err := purchasePoolAmount(verified.Terms(), minerFee)
-		if err != nil {
-			return nil, err
-		}
-		if amount == 0 {
-			amount = minimum
-		}
-		if amount < minimum {
-			return nil, errors.New("bitfs: pool amount does not cover content and settlement")
-		}
-	}
-	delay := options.RefundDelayBlocks
-	if delay == 0 {
-		delay = 5
-	}
-	lockHeight := int64(facts.BlockHeight) + int64(delay)
-	if lockHeight <= 0 || lockHeight >= 500_000_000 {
-		return nil, errors.New("bitfs: refund lock height is out of range")
-	}
+	// 按需开池：仅首个正额批次才选择仲裁方、计算池金额与退款锁高度并走 Kind 2/3/4；
+	// 续下（Resume）则直接恢复既存池。零额批次永远不触达此闭包。
+	poolOpened := false
 	var resumeState *PoolState
-	if options.Resume {
-		resumeState, err = LoadPoolState(t.Store, options.PoolID)
-		if err != nil {
-			return nil, fmt.Errorf("bitfs: resume requires a saved pool: %w", err)
+	ensurePool := func() error {
+		if poolOpened {
+			return nil
 		}
-		savedQuote, err := resumeState.Meta.QuoteRaw()
-		if err != nil {
-			return nil, err
+		if options.PoolID == "" {
+			return errors.New("bitfs: pool id is required to open a fee pool")
 		}
-		if !bytes.Equal(savedQuote, quoteArtifact.Bytes()) {
-			return nil, errors.New("bitfs: resume quote differs from the saved pool quote")
+		if t.Wallet == nil || t.Ledger == nil {
+			return errors.New("bitfs: wallet and ledger are required to open a fee pool")
 		}
-		if _, ok := t.Ledger.Pools()[options.PoolID]; !ok {
-			return nil, errors.New("bitfs: resume requires the pool in the ledger")
+		if !options.Resume && len(arbiters) == 0 {
+			return errors.New("bitfs: quote offers no arbiter")
 		}
-		if err := t.reconcileLedgerFromJournal(options.PoolID, resumeState); err != nil {
-			return nil, err
+		var arbiter protocol.PublicKey
+		if !options.Resume {
+			if options.Arbitration == nil {
+				return errors.New("bitfs: arbitration resolver required for a new pool")
+			}
+			selectedArbiter, err := options.Arbitration.Select(ctx, arbiters)
+			if err != nil {
+				return fmt.Errorf("bitfs: arbiter selection: %w", err)
+			}
+			arbiter = selectedArbiter
 		}
-	} else {
+		amount := options.PoolAmountSatoshis
+		if !options.Resume {
+			minerFee, err := PoolSettlementFee(t.Signer.PublicKey(), sellerPublicKey, arbiter, t.MinerFeeRate)
+			if err != nil {
+				return err
+			}
+			minimum, err := purchasePoolAmount(verified.Terms(), minerFee)
+			if err != nil {
+				return err
+			}
+			if amount == 0 {
+				amount = minimum
+			}
+			if amount < minimum {
+				return errors.New("bitfs: pool amount does not cover content and settlement")
+			}
+		}
+		delay := options.RefundDelayBlocks
+		if delay == 0 {
+			delay = 5
+		}
+		lockHeight := int64(facts.BlockHeight) + int64(delay)
+		if !options.Resume && (lockHeight <= 0 || lockHeight >= 500_000_000) {
+			return errors.New("bitfs: refund lock height is out of range")
+		}
+		if options.Resume {
+			state, err := LoadPoolState(t.Store, options.PoolID)
+			if err != nil {
+				return fmt.Errorf("bitfs: resume requires a saved pool: %w", err)
+			}
+			resumeState = state
+			savedQuote, err := state.Meta.QuoteRaw()
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(savedQuote, quoteArtifact.Bytes()) {
+				return errors.New("bitfs: resume quote differs from the saved pool quote")
+			}
+			if _, ok := t.Ledger.Pools()[options.PoolID]; !ok {
+				return errors.New("bitfs: resume requires the pool in the ledger")
+			}
+			if err := t.reconcileLedgerFromJournal(options.PoolID, state); err != nil {
+				return err
+			}
+			poolOpened = true
+			return nil
+		}
 		preparation, err := t.PreparePool(ctx, PreparePoolInput{
 			PoolID:             options.PoolID,
 			SellerID:           hex.EncodeToString(verified.SellerPublicKey()),
@@ -192,37 +209,44 @@ func (t *BuyerTask) RunPurchase(ctx context.Context, session PurchaseSession, op
 			ExpiryLockTime:     protocol.RefundLockTime(uint32(lockHeight)),
 		})
 		if err != nil {
-			return nil, err
+			return err
 		}
 		kind2, err := wire.ParseAs(wire.RefundPresignRequest, preparation.Kind2)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if err := session.Write(kind2); err != nil {
-			return nil, fmt.Errorf("bitfs: send kind2: %w", err)
+			return fmt.Errorf("bitfs: send kind2: %w", err)
 		}
 		kind3, err := session.Read()
 		if err != nil {
-			return nil, fmt.Errorf("bitfs: read kind3: %w", err)
+			return fmt.Errorf("bitfs: read kind3: %w", err)
 		}
 		if kind3.Kind() != wire.RefundPresignResponse {
-			return nil, fmt.Errorf("bitfs: expected Kind 3, got kind %d", kind3.Kind())
+			return fmt.Errorf("bitfs: expected Kind 3, got kind %d", kind3.Kind())
 		}
 		completion, err := t.CompletePool(ctx, preparation, kind3.Bytes())
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if options.Progress != nil {
 			options.Progress(PurchaseProgress{Stage: "opening"})
 		}
 		kind4, err := wire.ParseAs(wire.FundingTransactionDelivery, completion.Kind4)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if err := session.Write(kind4); err != nil {
-			return nil, fmt.Errorf("bitfs: send kind4: %w", err)
+			return fmt.Errorf("bitfs: send kind4: %w", err)
 		}
-	} // end of non-resume opening
+		poolOpened = true
+		return nil
+	}
+	if options.Resume {
+		if err := ensurePool(); err != nil {
+			return nil, err
+		}
+	}
 
 	rounds := 0
 	// On resume the seller may have missed the last Kind 7 (the disconnect can
@@ -248,67 +272,72 @@ func (t *BuyerTask) RunPurchase(ctx context.Context, session PurchaseSession, op
 	// journal leaves a saved Kind 5. Complete it while still deliverable; a
 	// delivered round whose authorization expired is an unresolved payment
 	// responsibility, never a silent abandonment.
-	if pending, err := PendingContentRequest(t.Store, options.PoolID); err != nil {
-		return nil, err
-	} else if pending != nil {
-		authorizationID, err := AuthorizationIDOfKind5(pending)
-		if err != nil {
+	if poolOpened {
+		if pending, err := PendingContentRequest(t.Store, options.PoolID); err != nil {
 			return nil, err
-		}
-		_, authorization, err := decodeKind5(pending)
-		if err != nil {
-			return nil, fmt.Errorf("bitfs: pending kind5 is invalid: %w", err)
-		}
-		hashes, err := content.DecodeContentHashes(authorization.ContentHashesCBOR)
-		if err != nil {
-			return nil, err
-		}
-		if authorization.DeliveryDeadlineUnixSeconds <= facts.Now.Unix() {
-			// A verified delivery bundle lets the round be completed (staged,
-			// journaled and paid) even after the deadline, including a crash
-			// with only part of the batch staged.
-			completed, err := t.completePendingFromBundle(ctx, session, options.PoolID, authorizationID, pending)
+		} else if pending != nil {
+			authorizationID, err := AuthorizationIDOfKind5(pending)
 			if err != nil {
 				return nil, err
 			}
-			if !completed {
-				if anyStaged(t.Store, hashes) {
-					if quoteExpired {
-						if err := t.recordRoundResponsibility(options.PoolID, authorizationID, hashes, "delivered round has no recoverable bundle and its payment authorization expired"); err != nil {
-							return nil, err
-						}
-						return nil, fmt.Errorf("bitfs: delivered round %s cannot be completed after the quote expired; pool left open and responsibility recorded", authorizationID)
-					}
-					// Delivered while a fresh authorization is still possible:
-					// abandon the expired request and buy the batch again.
-					if err := abandonPending(t.Store, options.PoolID, authorizationID); err != nil {
-						return nil, err
-					}
-				} else if err := abandonPending(t.Store, options.PoolID, authorizationID); err != nil {
+			_, authorization, err := decodeKind5(pending)
+			if err != nil {
+				return nil, fmt.Errorf("bitfs: pending kind5 is invalid: %w", err)
+			}
+			hashes, err := content.DecodeContentHashes(authorization.ContentHashesCBOR)
+			if err != nil {
+				return nil, err
+			}
+			if authorization.DeliveryDeadlineUnixSeconds <= facts.Now.Unix() {
+				// A verified delivery bundle lets the round be completed (staged,
+				// journaled and paid) even after the deadline, including a crash
+				// with only part of the batch staged.
+				completed, err := t.completePendingFromBundle(ctx, session, options.PoolID, authorizationID, pending)
+				if err != nil {
 					return nil, err
 				}
-			}
-		} else {
-			var replaySeed []byte
-			if staged, err := t.Store.Load("staging/seed"); err == nil {
-				replaySeed = staged
-			}
-			if err := t.replayPendingRound(ctx, session, options.PoolID, pending, replaySeed); err != nil {
-				return nil, fmt.Errorf("bitfs: complete the pending round: %w", err)
+				if !completed {
+					if anyStaged(t.Store, hashes) {
+						if quoteExpired {
+							if err := t.recordRoundResponsibility(options.PoolID, authorizationID, hashes, "delivered round has no recoverable bundle and its payment authorization expired"); err != nil {
+								return nil, err
+							}
+							return nil, fmt.Errorf("bitfs: delivered round %s cannot be completed after the quote expired; pool left open and responsibility recorded", authorizationID)
+						}
+						// Delivered while a fresh authorization is still possible:
+						// abandon the expired request and buy the batch again.
+						if err := abandonPending(t.Store, options.PoolID, authorizationID); err != nil {
+							return nil, err
+						}
+					} else if err := abandonPending(t.Store, options.PoolID, authorizationID); err != nil {
+						return nil, err
+					}
+				}
+			} else {
+				var replaySeed []byte
+				if staged, err := t.Store.Load("staging/seed"); err == nil {
+					replaySeed = staged
+				}
+				if err := t.replayPendingRound(ctx, session, options.PoolID, pending, replaySeed); err != nil {
+					return nil, fmt.Errorf("bitfs: complete the pending round: %w", err)
+				}
 			}
 		}
-	}
 
-	currentState, err := LoadPoolState(t.Store, options.PoolID)
-	if err != nil {
-		return nil, err
 	}
-	if err := t.reconcileLedgerFromJournal(options.PoolID, currentState); err != nil {
-		return nil, err
-	}
-	purchased, err := purchasedHashes(t.Store, currentState.Journal)
-	if err != nil {
-		return nil, err
+	purchased := map[string]bool{}
+	if poolOpened {
+		currentState, err := LoadPoolState(t.Store, options.PoolID)
+		if err != nil {
+			return nil, err
+		}
+		if err := t.reconcileLedgerFromJournal(options.PoolID, currentState); err != nil {
+			return nil, err
+		}
+		purchased, err = purchasedHashes(t.Store, currentState.Journal)
+		if err != nil {
+			return nil, err
+		}
 	}
 	seedHash := verified.SeedHash()
 	seedKey := hex.EncodeToString(seedHash)
@@ -316,11 +345,24 @@ func (t *BuyerTask) RunPurchase(ctx context.Context, session PurchaseSession, op
 	// An expired quote cannot authorize new content; the pool still closes and
 	// already-paid content is finalized (checked below).
 	if !quoteExpired {
-		if !purchased[seedKey] {
+		_, seedStaged := t.Store.Exists("staging/" + seedKey)
+		seedStagedExists := false
+		if exists, err := t.Store.Exists("staging/" + seedKey); err == nil && exists {
+			seedStagedExists = true
+		}
+		_ = seedStaged
+		if !purchased[seedKey] && !seedStagedExists {
 			if options.Progress != nil {
 				options.Progress(PurchaseProgress{Stage: "seed"})
 			}
-			if err := t.exchangeContent(ctx, session, options.PoolID, [][]byte{seedHash}, nil, verified, &rounds); err != nil {
+			poolIDForSeed := ""
+			if verified.Terms().SeedPriceSatoshis > 0 {
+				if err := ensurePool(); err != nil {
+					return nil, err
+				}
+				poolIDForSeed = options.PoolID
+			}
+			if err := t.exchangeContent(ctx, session, poolIDForSeed, [][]byte{seedHash}, nil, verified, &rounds); err != nil {
 				return nil, err
 			}
 		}
@@ -346,10 +388,26 @@ func (t *BuyerTask) RunPurchase(ctx context.Context, session PurchaseSession, op
 		if maxBatch == 0 {
 			maxBatch = 64
 		}
+		terms := verified.Terms()
+		var tailHash []byte
+		if len(blockHashes) > 0 {
+			tailHash = blockHashes[len(blockHashes)-1]
+		}
+		priceFor := func(hash []byte) uint64 {
+			if tailHash != nil && bytes.Equal(hash, tailHash) {
+				return terms.TailPriceSatoshis
+			}
+			return terms.FullBlockPriceSatoshis
+		}
+		stagedExists := func(key string) bool {
+			exists, err := t.Store.Exists("staging/" + key)
+			return err == nil && exists
+		}
 		missing := make([][]byte, 0, len(blockHashes))
 		done := 0
 		for _, hash := range blockHashes {
-			if purchased[hex.EncodeToString(hash)] {
+			key := hex.EncodeToString(hash)
+			if purchased[key] || (priceFor(hash) == 0 && stagedExists(key)) {
 				done++
 				continue
 			}
@@ -360,7 +418,18 @@ func (t *BuyerTask) RunPurchase(ctx context.Context, session PurchaseSession, op
 			if end > len(missing) {
 				end = len(missing)
 			}
-			if err := t.exchangeContent(ctx, session, options.PoolID, missing[start:end], seed, verified, &rounds); err != nil {
+			batchAmount := uint64(0)
+			for _, hash := range missing[start:end] {
+				batchAmount += priceFor(hash)
+			}
+			poolIDForBatch := ""
+			if batchAmount > 0 {
+				if err := ensurePool(); err != nil {
+					return nil, err
+				}
+				poolIDForBatch = options.PoolID
+			}
+			if err := t.exchangeContent(ctx, session, poolIDForBatch, missing[start:end], seed, verified, &rounds); err != nil {
 				return nil, fmt.Errorf("bitfs: block batch %d: %w", start, err)
 			}
 			done += end - start
@@ -371,21 +440,29 @@ func (t *BuyerTask) RunPurchase(ctx context.Context, session PurchaseSession, op
 	}
 
 	// Success requires every content hash to be covered by a journaled payment
-	// round, not merely present in staging.
-	currentState, err = LoadPoolState(t.Store, options.PoolID)
-	if err != nil {
-		return nil, err
+	// round (paid hashes) or a verified pool-less delivery (zero-amount hashes),
+	// not merely present in staging.
+	if poolOpened {
+		currentState, err := LoadPoolState(t.Store, options.PoolID)
+		if err != nil {
+			return nil, err
+		}
+		if err := t.reconcileLedgerFromJournal(options.PoolID, currentState); err != nil {
+			return nil, err
+		}
+		purchased, err = purchasedHashes(t.Store, currentState.Journal)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if err := t.reconcileLedgerFromJournal(options.PoolID, currentState); err != nil {
-		return nil, err
+	termsForFinal := verified.Terms()
+	stagedExistsFinal := func(key string) bool {
+		exists, err := t.Store.Exists("staging/" + key)
+		return err == nil && exists
 	}
-	purchased, err = purchasedHashes(t.Store, currentState.Journal)
-	if err != nil {
-		return nil, err
-	}
-	allPurchased := purchased[seedKey]
+	allPurchased := purchased[seedKey] || (termsForFinal.SeedPriceSatoshis == 0 && stagedExistsFinal(seedKey))
 	var stagedUnpaid [][]byte
-	if !allPurchased {
+	if !allPurchased && termsForFinal.SeedPriceSatoshis > 0 {
 		if exists, _ := t.Store.Exists("staging/" + seedKey); exists {
 			stagedUnpaid = append(stagedUnpaid, seedHash)
 		}
@@ -403,10 +480,18 @@ func (t *BuyerTask) RunPurchase(ctx context.Context, session PurchaseSession, op
 				break
 			}
 			key := hex.EncodeToString(hash.Bytes())
-			if !purchased[key] {
+			hashBytes := hash.Bytes()
+			blockPrice := termsForFinal.FullBlockPriceSatoshis
+			if index == blockCount-1 {
+				blockPrice = termsForFinal.TailPriceSatoshis
+			}
+			freeDone := purchased[key] || (blockPrice == 0 && stagedExistsFinal(key))
+			if !freeDone {
 				allPurchased = false
-				if exists, _ := t.Store.Exists("staging/" + key); exists {
-					stagedUnpaid = append(stagedUnpaid, hash.Bytes())
+				if blockPrice > 0 {
+					if exists, _ := t.Store.Exists("staging/" + key); exists {
+						stagedUnpaid = append(stagedUnpaid, hashBytes)
+					}
 				}
 			}
 		}
@@ -416,61 +501,69 @@ func (t *BuyerTask) RunPurchase(ctx context.Context, session PurchaseSession, op
 	if len(stagedUnpaid) > 0 {
 		// Delivered but never journaled content means an unresolved payment
 		// responsibility: never run the normal close path in that state.
-		if err := t.recordRoundResponsibility(options.PoolID, "", stagedUnpaid, "staged content was delivered but never journaled"); err != nil {
-			return nil, err
+		if poolOpened {
+			if err := t.recordRoundResponsibility(options.PoolID, "", stagedUnpaid, "staged content was delivered but never journaled"); err != nil {
+				return nil, err
+			}
 		}
 		return nil, errors.New("bitfs: delivered content has no committed payment; pool left open and responsibility recorded")
 	}
 
-	if options.Progress != nil {
-		options.Progress(PurchaseProgress{Stage: "closing"})
+	result := &PurchaseResult{}
+	if poolOpened {
+		result.PoolID = options.PoolID
 	}
-	closePreparation, err := t.PrepareClose(ctx, options.PoolID)
-	if err != nil {
-		return nil, err
-	}
-	kind12, err := wire.ParseAs(wire.PoolCloseRequest, closePreparation.Kind12)
-	if err != nil {
-		return nil, err
-	}
-	if err := session.Write(kind12); err != nil {
-		return nil, fmt.Errorf("bitfs: send kind12: %w", err)
-	}
-	kind13, err := session.Read()
-	if err != nil {
-		return nil, fmt.Errorf("bitfs: read kind13: %w", err)
-	}
-	if kind13.Kind() != wire.PoolCloseResponse {
-		return nil, fmt.Errorf("bitfs: expected Kind 13, got kind %d", kind13.Kind())
-	}
-	closed, err := t.CompleteClose(ctx, options.PoolID, kind13.Bytes())
-	if err != nil {
-		return nil, err
-	}
-	poolRecord := t.Ledger.Pools()[options.PoolID]
-	result := &PurchaseResult{PoolID: options.PoolID, Committed: poolRecord.Committed}
-	if !closed.Closed {
-		// The seller broadcasts before answering, but mempool propagation to
-		// the chain API is not instant: poll for a bounded window.
-		observed := false
-		deadline := time.Now().Add(90 * time.Second)
-		for time.Now().Before(deadline) {
-			if confirmed, err := t.ReconcileClose(ctx, options.PoolID); err == nil && confirmed {
-				observed = true
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return result, ctx.Err()
-			case <-time.After(3 * time.Second):
-			}
+	if poolOpened {
+		if options.Progress != nil {
+			options.Progress(PurchaseProgress{Stage: "closing"})
 		}
-		if !observed {
-			return result, errors.New("bitfs: close transaction was not observed")
+		closePreparation, err := t.PrepareClose(ctx, options.PoolID)
+		if err != nil {
+			return nil, err
+		}
+		kind12, err := wire.ParseAs(wire.PoolCloseRequest, closePreparation.Kind12)
+		if err != nil {
+			return nil, err
+		}
+		if err := session.Write(kind12); err != nil {
+			return nil, fmt.Errorf("bitfs: send kind12: %w", err)
+		}
+		kind13, err := session.Read()
+		if err != nil {
+			return nil, fmt.Errorf("bitfs: read kind13: %w", err)
+		}
+		if kind13.Kind() != wire.PoolCloseResponse {
+			return nil, fmt.Errorf("bitfs: expected Kind 13, got kind %d", kind13.Kind())
+		}
+		closed, err := t.CompleteClose(ctx, options.PoolID, kind13.Bytes())
+		if err != nil {
+			return nil, err
+		}
+		poolRecord := t.Ledger.Pools()[options.PoolID]
+		result.Committed = poolRecord.Committed
+		if !closed.Closed {
+			// The seller broadcasts before answering, but mempool propagation to
+			// the chain API is not instant: poll for a bounded window.
+			observed := false
+			deadline := time.Now().Add(90 * time.Second)
+			for time.Now().Before(deadline) {
+				if confirmed, err := t.ReconcileClose(ctx, options.PoolID); err == nil && confirmed {
+					observed = true
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return result, ctx.Err()
+				case <-time.After(3 * time.Second):
+				}
+			}
+			if !observed {
+				return result, errors.New("bitfs: close transaction was not observed")
+			}
 		}
 	}
 	if !allPurchased {
-		return result, errors.New("bitfs: content is incomplete; pool closed but the file was not finalized")
+		return result, errors.New("bitfs: content is incomplete; file was not finalized")
 	}
 	if options.Progress != nil {
 		options.Progress(PurchaseProgress{Stage: "assembled"})
@@ -582,14 +675,16 @@ func (t *BuyerTask) exchangeContent(ctx context.Context, session PurchaseSession
 	if err != nil {
 		return err
 	}
-	kind7, err := wire.ParseAs(wire.PaymentUpdate, result.Kind7)
-	if err != nil {
-		return err
-	}
-	// CompleteDelivery already staged the verified payloads before advancing
-	// the payment journal; only the payment update leaves the process now.
-	if err := session.Write(kind7); err != nil {
-		return fmt.Errorf("bitfs: send kind7: %w", err)
+	if result.PaymentRequired {
+		kind7, err := wire.ParseAs(wire.PaymentUpdate, result.Kind7)
+		if err != nil {
+			return err
+		}
+		// CompleteDelivery already staged the verified payloads before advancing
+		// the payment journal; only the payment update leaves the process now.
+		if err := session.Write(kind7); err != nil {
+			return fmt.Errorf("bitfs: send kind7: %w", err)
+		}
 	}
 	*rounds++
 	return nil
@@ -638,10 +733,24 @@ func anyStaged(s store.Repository, hashes [][]byte) bool {
 // staging and expired deadlines; it never re-verifies time-gated evidence.
 func (t *BuyerTask) completePendingFromBundle(ctx context.Context, session PurchaseSession, poolID, authorizationID string, pending []byte) (bool, error) {
 	bundle, err := LoadDeliveryBundle(t.Store, poolID, authorizationID)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) {
+		raw, loadErr := t.Store.Load(verifiedPath(poolID, authorizationID))
+		if errors.Is(loadErr, os.ErrNotExist) {
 			return false, nil
 		}
+		if loadErr != nil {
+			return false, loadErr
+		}
+		var checkpoint verifiedBatch
+		if err := json.Unmarshal(raw, &checkpoint); err != nil {
+			return false, err
+		}
+		if _, err := t.CompleteDelivery(ctx, DeliveryInput{PoolID: poolID, Kind5: pending, Kind6: checkpoint.Kind6, Seed: checkpoint.Seed}); err != nil {
+			return false, err
+		}
+		bundle, err = LoadDeliveryBundle(t.Store, poolID, authorizationID)
+	}
+	if err != nil {
 		return false, err
 	}
 	state, err := LoadPoolState(t.Store, poolID)

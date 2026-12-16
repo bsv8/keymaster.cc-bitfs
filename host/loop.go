@@ -255,7 +255,7 @@ func (l *Loop) handleEvent(event scheduler.Event) {
 }
 
 func (l *Loop) dispatch(command scheduler.Command) {
-	key := command.PoolID
+	key := poolIDOrEmpty(command)
 	if key != "" && l.busy[key] {
 		l.deferred[key] = append(l.deferred[key], command)
 		return
@@ -275,7 +275,7 @@ func (l *Loop) dispatch(command scheduler.Command) {
 }
 
 func (l *Loop) finish(command scheduler.Command) {
-	key := command.PoolID
+	key := poolIDOrEmpty(command)
 	if key != "" {
 		if deferred := l.deferred[key]; len(deferred) > 0 {
 			next := deferred[0]

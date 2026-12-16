@@ -185,8 +185,9 @@ func (s *Seller) CreateQuote(ctx context.Context, request QuoteRequest) (*QuoteR
 	if maxBlocks == 0 {
 		maxBlocks = defaultMaxBlocksBatch
 	}
-	expiresAt := s.Facts().Now.Unix() + int64(ttl/time.Second)
-	artifact, terms, err := protocolseller.CreateQuote(ctx, s.Facts(), s.Signer, protocolseller.QuoteDraft{
+	now := time.Now()
+	expiresAt := now.Unix() + int64(ttl/time.Second)
+	artifact, terms, err := protocolseller.CreateQuote(ctx, protocol.Facts{Now: now}, s.Signer, protocolseller.QuoteDraft{
 		SeedHash:                   seedHashBytes(entry.SeedHashHex),
 		BuyerPublicKey:             request.BuyerPublicKey,
 		SeedPriceSatoshis:          protocol.Satoshis(seedPriceValue),
@@ -322,9 +323,26 @@ func (s *Seller) PrepareDelivery(ctx context.Context, sessionID string, kind5 []
 	if err != nil {
 		return nil, err
 	}
-	// 验证授权和完整仲裁候选后才允许读取正文，不能只检查内容款余额。
+	signedQuote, err := content.DecodeSignedFileQuote(quoteRaw)
+	if err != nil {
+		return nil, err
+	}
+	terms, err := content.DecodeFileQuoteTerms(signedQuote.FileQuoteTermsCBOR)
+	if err != nil {
+		return nil, err
+	}
+	seedHashHex := hex.EncodeToString(terms.SeedHash)
+	catalogEntry, err := s.Catalog.Preferred(ctx, seedHashHex)
+	if err != nil {
+		return nil, err
+	}
+	if catalogEntry == nil {
+		return nil, fmt.Errorf("sell: catalog file for seed %s disappeared", seedHashHex)
+	}
+	// 验证授权和完整仲裁候选后才允许读取正文块，不能只检查内容款余额。
+	// 金额分类所需的已验证 seed 先行读取（仅 seed、非正文块）。
 	summary, err := protocolseller.InspectDeliveryRequest(s.Facts(), protocolseller.InspectDeliveryRequestInput{
-		QuoteRaw: quoteRaw, Pool: *poolEvidence, RequestRaw: kind5,
+		QuoteRaw: quoteRaw, Pool: poolEvidence, RequestRaw: kind5, Seed: catalogEntry.Seed,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("sell: reject delivery request: %w", err)
@@ -342,20 +360,12 @@ func (s *Seller) PrepareDelivery(ctx context.Context, sessionID string, kind5 []
 	if _, err := pool.BuildArbitrationPaymentFromClaim(details.PoolOutputSatoshis, details.PoolLockingScript, poolEvidence.Opening.RefundTemplateRaw, uint32(summary.PaymentSequence), uint64(summary.SellerAmountAfterSatoshis)); err != nil {
 		return nil, fmt.Errorf("sell: insufficient complete delivery capacity: %w", err)
 	}
-	signedQuote, err := content.DecodeSignedFileQuote(quoteRaw)
-	if err != nil {
-		return nil, err
-	}
-	terms, err := content.DecodeFileQuoteTerms(signedQuote.FileQuoteTermsCBOR)
-	if err != nil {
-		return nil, err
-	}
-	payloads, seed, err := s.servePayloads(ctx, sessionID, hex.EncodeToString(terms.SeedHash), kind5)
+	payloads, seed, err := s.servePayloads(ctx, sessionID, seedHashHex, kind5)
 	if err != nil {
 		return nil, err
 	}
 	artifact, _, err := protocolseller.PrepareDelivery(ctx, s.Facts(), protocolseller.DeliveryInput{
-		QuoteRaw: quoteRaw, Pool: *poolEvidence, RequestRaw: kind5,
+		QuoteRaw: quoteRaw, Pool: poolEvidence, RequestRaw: kind5,
 		ContentPayloads: payloads, Seed: seed,
 	}, s.Signer)
 	if err != nil {
@@ -379,6 +389,79 @@ func (s *Seller) PrepareDelivery(ctx context.Context, sessionID string, kind5 []
 		return nil, err
 	}
 	if err := s.Sessions.SaveExact(sessionPath(sessionID, deliveriesDir+"/"+authorizationID+"/record.json"), encoded); err != nil {
+		return nil, err
+	}
+	return kind6, nil
+}
+
+// PreparePoolLessDelivery verifies an exact unified Kind 5 request without a
+// payment authorization against the persisted quote, resolves the requested
+// payloads from the bound catalog entry and persists the signed Kind 6 before
+// returning it. Repeating the same request reuses the saved exact Kind 6
+// instead of signing a new one. Zero-amount delivery involves no fee pool,
+// arbiter or chain facts; the protocol independently verifies the batch
+// amount is zero before any content is read for delivery.
+func (s *Seller) PreparePoolLessDelivery(ctx context.Context, sessionID string, kind5 []byte) ([]byte, error) {
+	bitfsdebug.Log("keymaster.cc-bitfs", "seller.poolLess.prepare", func() any { return map[string]any{"sessionId": sessionID, "bytes": len(kind5)} })
+	if err := s.validate(); err != nil {
+		return nil, err
+	}
+	if err := validSessionID(sessionID); err != nil {
+		return nil, err
+	}
+	quoteRaw, err := s.loadQuote(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	signedQuote, err := content.DecodeSignedFileQuote(quoteRaw)
+	if err != nil {
+		return nil, err
+	}
+	terms, err := content.DecodeFileQuoteTerms(signedQuote.FileQuoteTermsCBOR)
+	if err != nil {
+		return nil, err
+	}
+	seedHashHex := hex.EncodeToString(terms.SeedHash)
+	entry, err := s.Catalog.Preferred(ctx, seedHashHex)
+	if err != nil {
+		return nil, err
+	}
+	if entry == nil {
+		return nil, fmt.Errorf("sell: catalog file for seed %s disappeared", seedHashHex)
+	}
+	summary, err := protocolseller.InspectDeliveryRequest(protocol.Facts{Now: time.Now()}, protocolseller.InspectDeliveryRequestInput{
+		QuoteRaw: quoteRaw, RequestRaw: kind5, Seed: entry.Seed,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("sell: reject pool-less request: %w", err)
+	}
+	if summary.PaymentRequired {
+		return nil, fmt.Errorf("sell: pool-less delivery requires a zero-amount request")
+	}
+	requestID := hex.EncodeToString(summary.ContentRequestID[:])
+	base := deliveriesDir + "/free-" + requestID
+	kind6Path := sessionPath(sessionID, base+"/kind6.bin")
+	if existing, err := s.Sessions.Load(kind6Path); err == nil {
+		return existing, nil
+	}
+	payloads, _, err := s.servePayloadsForHashes(ctx, sessionID, seedHashHex, summary.ContentHashes)
+	if err != nil {
+		return nil, err
+	}
+	artifact, _, err := protocolseller.PrepareDelivery(ctx, protocol.Facts{Now: time.Now()}, protocolseller.DeliveryInput{
+		QuoteRaw: quoteRaw, RequestRaw: kind5, ContentPayloads: payloads, Seed: entry.Seed,
+	}, s.Signer)
+	if err != nil {
+		return nil, fmt.Errorf("sell: prepare pool-less delivery: %w", err)
+	}
+	kind6 := artifact.Bytes()
+	if err := s.Sessions.SaveExact(sessionPath(sessionID, base+"/quote.bin"), quoteRaw); err != nil {
+		return nil, err
+	}
+	if err := s.Sessions.SaveExact(sessionPath(sessionID, base+"/kind5.bin"), kind5); err != nil {
+		return nil, err
+	}
+	if err := s.Sessions.SaveExact(kind6Path, kind6); err != nil {
 		return nil, err
 	}
 	return kind6, nil
@@ -566,6 +649,10 @@ func (s *Seller) servePayloads(ctx context.Context, sessionID, seedHashHex strin
 	if err != nil {
 		return nil, nil, err
 	}
+	return s.servePayloadsForHashes(ctx, sessionID, seedHashHex, hashes)
+}
+
+func (s *Seller) servePayloadsForHashes(ctx context.Context, sessionID, seedHashHex string, hashes [][]byte) ([][]byte, []byte, error) {
 	entry, err := s.Catalog.Preferred(ctx, seedHashHex)
 	if err != nil {
 		return nil, nil, err
@@ -749,7 +836,7 @@ func contentHashesOf(kind5 []byte) ([][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	authorization, err := content.DecodePaymentAuthorization(request.PaymentAuthorizationCBOR)
+	authorization, err := content.DecodeNormalizedPaymentAuthorization(request.PaymentAuthorizationCBOR)
 	if err != nil {
 		return nil, err
 	}

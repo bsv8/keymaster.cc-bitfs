@@ -9,7 +9,7 @@ import { deleteBitfsDownload, downloadDeletionPath, downloadIntentPath, download
 import { bitfsPoolSettlementFee } from "./poolBudget.js";
 import { createBitfsFundingLedger, observedBitfsOpeningFee } from "./funding.js";
 import { selectBitfsMediaType } from "./mediaTypeVote.js";
-import { createSchedulerPoolSession, findBuyerPoolResponseSession, readSchedulerPoolSessionId, schedulerPoolSessionId } from "./poolRouting.js";
+import { deliverySessionId, createDeliverySession, createSchedulerPoolSession, findBuyerPoolResponseSession, readSchedulerPoolSessionId, schedulerPoolSessionId } from "./poolRouting.js";
 import { createBitfsPurchaseTasks } from "./purchaseTasks.js";
 import { createBitfsSessionJournal } from "./sessionJournal.js";
 import { MonotonicClock, SchedulerAdapter, SchedulerCommandExecutor, createSchedulerSnapshotStore, sharedDownloadScheduler, type SchedulerHostSettings } from "./scheduler/index.js";
@@ -17,7 +17,6 @@ import { schedulerCloseAmounts, schedulerOpeningBudget } from "./scheduler/fundi
 import type { BitfsBuyerFunding, BitfsStore, BsvNetwork } from "./ports.js";
 
 export interface BitfsBuyerSettings extends SchedulerHostSettings {
-  buyerAutoPurchaseEnabled: boolean;
   maxConcurrentDownloads: number;
   refundDelayBlocks: number;
 }
@@ -106,7 +105,6 @@ function quoteArbiter(task: Download, quote: BitfsBuyerQuoteView, endpoints: Bit
     && endpoint.publicKeyHex !== quote.sellerPublicKeyHex && quote.supportedArbiterPublicKeys.includes(endpoint.publicKeyHex));
 }
 
-
 export type BitfsBuyerTransportEvent =
   | { type: "frame"; sessionId: string; frame: Uint8Array }
   | { type: "closed"; sessionId: string }
@@ -133,7 +131,7 @@ type Download = {
   identity: BitfsBuyerIdentity;
   seed: string;
   settings: BitfsBuyerSettings;
-  manualPurchase?: boolean;
+  autoStartOnQuote: boolean;
   controller: AbortController;
   release(): void;
   links: Map<string, Link>;
@@ -331,6 +329,25 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
     await event(task, `pause-${task.runId}`, { type: "pause" });
   }
 
+  async function releaseDelivery(runtime: Purchase, requestId: string, commandId: string): Promise<void> {
+    const id = deliverySessionId(runtime.id, requestId);
+    const session = await journalSessions.get(id);
+    if (session && session.phase !== "completed" && session.phase !== "cancelled") {
+      await journalSessions.update(id, session.revision, { phase: "cancelled", pendingAuthorizationId: undefined }, Date.now());
+    }
+    await runtime.plan.releaseDispatch(id, []);
+    await runtime.adapter.settle(commandId);
+  }
+
+  async function registerStagedManifest(task: Download): Promise<void> {
+    const state = task.purchase!.adapter.snapshot();
+    if (state.manifest || !state.completed[task.seed]) return;
+    const seed = await content.get(`bitfs-staging/by-seed/${task.seed}/seed.bin`, { signal: task.controller.signal });
+    if (!seed) throw new Error("本地缺少已验收的 Seed");
+    const blockHashes = await readVerifiedSeed(task.seed, seed.bytes);
+    await event(task, `manifest-${task.seed}`, { type: "manifest", blockHashes });
+  }
+
   async function event(task: Download, eventId: string, payload: Payload): Promise<void> {
     assertCurrent(task);
     const runtime = task.purchase;
@@ -340,7 +357,22 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
       eventId, payload, revision: runtime.adapter.snapshot().revision,
       scheduler: schedulerOwnership(runtime.adapter.snapshot()),
     }));
-    const commands = await runtime.adapter.handle({ eventId, payload });
+    const before = runtime.adapter.snapshot();
+    const commands = await runtime.adapter.handle({ eventId, payload }, async command => {
+      const quote = [...task.links.values()].find(link => link.quote?.sessionId === command.quote.sessionId)?.quote;
+      if (!quote) return;
+      const endpoint = quoteArbiter(task, quote, await options.arbitrationServices());
+      if (!endpoint) return;
+      return String(await bitfsPoolSettlementFee({
+        buyerPublicKey: hexToBytes(task.identity.owner), sellerPublicKey: hexToBytes(quote.sellerPublicKeyHex),
+        arbiterPublicKey: hexToBytes(endpoint.publicKeyHex),
+      }, BigInt(options.feeRate())));
+    });
+    const after = runtime.adapter.snapshot();
+    for (const request of Object.values(before.requests)) {
+      if (request.poolId !== null || !["pending", "unresolved"].includes(request.state) || after.requests[request.id]?.state !== "rejected") continue;
+      await releaseDelivery(runtime, request.id, request.commandId);
+    }
     await runCommands(task, commands);
     if (task.stopped) return;
     await updateView(task, runtime);
@@ -392,10 +424,11 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
           await event(task, `open-error-${command.commandId}`,
             { type: "open-failed", poolId: command.poolId, commandId: command.commandId, released: true, insufficientFunds: true });
         } else if (command.type === "download") {
-          const id = schedulerPoolSessionId(runtime.id, command.poolId);
+          const id = command.poolId === null ? deliverySessionId(runtime.id, command.requestId) : schedulerPoolSessionId(runtime.id, command.poolId);
           const record = await journalSessions.get(id);
-          const safeToRetry = record?.phase === "funded" && !record.pendingAuthorizationId;
-          if (safeToRetry) await runtime.plan.releaseDispatch(id, []);
+          const safeToRetry = command.poolId === null || (record?.phase === "funded" && !record.pendingAuthorizationId);
+          if (command.poolId === null && record?.evidence.some(name => name.startsWith("delivery-verified-at-"))) throw error;
+          if (safeToRetry && command.poolId !== null) await runtime.plan.releaseDispatch(id, []);
           await event(task, `request-error-${command.commandId}`, { type: "request-rejected", requestId: command.requestId, safeToRetry });
         } else if (command.type === "close") {
           await event(task, `close-error-${command.commandId}`, { type: "unknown", poolId: command.poolId, commandId: command.commandId });
@@ -440,7 +473,13 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
     return { async send(frame: Uint8Array) {
       assertCurrent(task);
       if (link.closed) throw new Error("卖家连接已关闭");
-      await link.offer.send(frame, task.controller.signal);
+      try { await link.offer.send(frame, task.controller.signal); }
+      catch (error) {
+        link.closed = true;
+        void link.offer.close().catch(cause => traceBitfs("buyer.seat.close.failed", () => ({ cause })));
+        if (link.quote) scheduleFact(task, () => reportSellerLinks(task, link.quote!.sellerPublicKeyHex, `send-offline-${link.offer.sessionId}`));
+        throw error;
+      }
     } };
   }
 
@@ -448,21 +487,29 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
     void serial(task, record).catch(error => drop(task, error));
   }
 
-  async function protocolFor(task: Download, link: Link, sessionId: string): Promise<BitfsBuyerProtocol> {
-    const old = link.protocols.get(sessionId);
+  async function protocolFor(task: Download, link: Link | undefined, sessionId: string, recovered?: Array<() => Promise<void>>): Promise<BitfsBuyerProtocol> {
+    const old = link?.protocols.get(sessionId);
     if (old) return old;
     const runtime = task.purchase!;
-    const rate = options.feeRate();
+    let rate: bigint | undefined;
+    let funding: BitfsBuyerFunding | undefined;
+    const reportDelivery = (run: () => Promise<void>) => {
+      if (recovered) recovered.push(run);
+      else scheduleFact(task, run);
+    };
     const protocol = new BitfsBuyerProtocol({
       sessions: journalSessions,
-      task: options.funding(task.seed, task.controller.signal),
+      get task() { return funding ??= options.funding(task.seed, task.controller.signal); },
       signer: signer(task),
       contentStore: content,
       transportSignal: task.controller.signal,
       commitContent: () => commit(task),
       downloadPlan: runtime.plan, dispatchMode: true, selectionPriority: "recent-speed",
-      refundDelayBlocks: task.settings.refundDelayBlocks, minerFeeRateSatoshisPerKilobyte: BigInt(rate),
+      refundDelayBlocks: task.settings.refundDelayBlocks,
+      get minerFeeRateSatoshisPerKilobyte() { return rate ??= BigInt(options.feeRate()); },
+      set minerFeeRateSatoshisPerKilobyte(value: bigint) { rate = value; },
       arbitrationServices: async () => {
+        if (!link) throw new Error("缺少开池报价连接");
         const selected = quoteArbiter(task, link.quote!, await options.arbitrationServices());
         return selected ? [selected] : [];
       },
@@ -481,10 +528,14 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
         });
         await runtime.adapter.settle(pool.openCommandId);
       }),
-      onDispatchedDelivery: delivery => scheduleFact(task, async () => {
+      onDispatchedDelivery: delivery => reportDelivery(async () => {
         const state = runtime.adapter.snapshot();
         const pool = Object.values(state.pools).find(item => schedulerPoolSessionId(runtime.id, item.id) === sessionId);
-        const request = pool?.requestId ? state.requests[pool.requestId] : undefined;
+        // 无池会话没有内核 Pool：按确定性无池会话编号反查在途请求。
+        const request = (pool?.requestId ? state.requests[pool.requestId] : undefined)
+          ?? Object.values(state.requests).find(item => item.poolId === null
+            && deliverySessionId(runtime.id, item.id) === sessionId
+            && (item.state === "pending" || item.state === "unresolved"));
         if (!request) return;
         const endedAt = Date.now();
         const elapsed = Math.max(1, Math.round(delivery.endedAt - delivery.startedAt));
@@ -493,12 +544,7 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
           acceptedBlockBytes: delivery.acceptedBlockBytes, startedAt: endedAt - elapsed, endedAt,
         });
         await runtime.adapter.settle(request.commandId);
-        if (!runtime.adapter.snapshot().manifest && runtime.adapter.snapshot().completed[task.seed] === "purchased") {
-          const seed = await content.get(`bitfs-staging/by-seed/${task.seed}/seed.bin`, { signal: task.controller.signal });
-          if (!seed) throw new Error("本地缺少已验收的 Seed");
-          const blockHashes = await readVerifiedSeed(task.seed, seed.bytes);
-          await event(task, `manifest-${sessionId}`, { type: "manifest", blockHashes });
-        }
+        await registerStagedManifest(task);
       }),
       onPoolClosed: () => scheduleFact(task, async () => {
         const pool = Object.values(runtime.adapter.snapshot().pools).find(item => schedulerPoolSessionId(runtime.id, item.id) === sessionId);
@@ -521,7 +567,7 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
         }
       }),
     });
-    link.protocols.set(sessionId, protocol);
+    link?.protocols.set(sessionId, protocol);
     return protocol;
   }
 
@@ -617,7 +663,12 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
     for (const entry of runtime.adapter.pendingCommands()) {
       const command = entry.command;
       if (command.type === "discover") continue;
-      const pool = states.pools[command.poolId];
+      if (command.type === "download" && command.poolId === null) {
+        if (command.quote.sellerId !== sellerId || (command.seatIndex ?? 0) !== link.seatIndex) continue;
+        await runCommands(task, [command]);
+        continue;
+      }
+      const pool = command.poolId === null ? undefined : states.pools[command.poolId];
       if (!pool || pool.sellerId !== sellerId || (pool.seatIndex ?? 0) !== link.seatIndex) continue;
       if (pool.funding === "failed" || (pool.funding === "closed" && pool.refundAvailable)) {
         await runtime.adapter.settle(command.commandId);
@@ -659,16 +710,9 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
 
   async function quoteFact(task: Download, quote: BitfsBuyerQuoteView): Promise<void> {
     const runtime = task.purchase!;
-    const endpoint = quoteArbiter(task, quote, await options.arbitrationServices());
-    if (!endpoint) return;
-    const feeRate = options.feeRate();
-    const minerFee = await bitfsPoolSettlementFee({
-      buyerPublicKey: hexToBytes(task.identity.owner), sellerPublicKey: hexToBytes(quote.sellerPublicKeyHex),
-      arbiterPublicKey: hexToBytes(endpoint.publicKeyHex),
-    }, BigInt(feeRate));
     const previous = runtime.adapter.snapshot().sellers[quote.sellerPublicKeyHex]?.quote?.version ?? 0;
     const fees = {
-      version: 1, opening: minerFee.toString(), settlement: minerFee.toString(),
+      version: 1, opening: "0", settlement: "0",
       arbitrationBase: "0", arbitrationPerItem: "0",
     };
     await event(task, `quote-${quote.sessionId}`, { type: "quote", quote: {
@@ -691,10 +735,6 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
     if (!selected) throw new Error("报价已失效");
     const maxPrice = maximum ?? task.settings.maxFullBlockPriceSatoshis;
     if (BigInt(selected.fullBlockPriceSatoshis) > BigInt(maxPrice)) throw new Error("报价超过选定的最高价");
-    const endpoints = await options.arbitrationServices();
-    if (!quoteArbiter(task, selected, endpoints)) {
-      throw new Error("报价没有本网络已配置的可信仲裁服务");
-    }
     for (let slot = 0; slot < task.settings.maxConcurrentDownloads && !task.releaseSlot; slot++) {
       task.releaseSlot = await options.tryLock(`bitfs:slots:${task.identity.owner}:${slot}`);
     }
@@ -770,6 +810,28 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
         }
       },
       dispatchDownload: async command => {
+        if (command.poolId === null) {
+          // 零额无池派发：按调度请求确定性交付会话直接发出统一请求（无付款授权），
+          // 不建立费用池、不等待开池事件。会话/证据/暂存/入库流程与带池路径共用。
+          const seatIndex = command.seatIndex ?? 0;
+          const link = target(command.quote.sellerId, seatIndex);
+          const sessionId = deliverySessionId(started.taskId, command.requestId);
+          const existed = !!await journalSessions.get(sessionId);
+          const created = await createDeliverySession({
+            sessions: journalSessions, sessionId, quoteSessionId: command.quote.sessionId, nowMs: Date.now(),
+          });
+          if (!existed) await tasks.attach(started.taskId, created.sessionId);
+          const protocol = await protocolFor(task, link, sessionId);
+          const quoteRaw = await journalSessions.getEvidence(command.quote.sessionId, "kind1-quote");
+          if (!quoteRaw) throw new Error("本次报价缺失");
+          await protocol.ensurePoolLessSession({ sessionId, quoteRaw });
+          link.requestProgress = { id: command.requestId, start: link.bytesIn ?? 0, sent: 0 };
+          if (!await protocol.replayDispatchedRequest({ sessionId, stream: stream(task, link) })) {
+            const contentIds = command.contentIds.slice(0, command.quote.maxBlocks);
+            await protocol.dispatchRequest({ sessionId, quoteRaw, contentIds, maxPayment: command.maxPayment, stream: stream(task, link) });
+          }
+          return;
+        }
         const pool = adapter.snapshot().pools[command.poolId]!;
         const link = target(pool.sellerId, pool.seatIndex ?? 0);
         const sessionId = await readSchedulerPoolSessionId(journalSessions, started.taskId, pool);
@@ -777,7 +839,7 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
         const quoteRaw = await journalSessions.getEvidence(command.quote.sessionId, "kind1-quote");
         if (!quoteRaw) throw new Error("本次报价缺失");
         link.requestProgress = { id: command.requestId, start: link.bytesIn ?? 0, sent: 0 };
-        if (!await protocol.replayDispatchedRequest({ sessionId, stream: stream(task, link) })) {
+        if (!await protocol.replayDispatchedRequest({ sessionId, stream: stream(task, link), contentIds: command.contentIds.slice(0, command.quote.maxBlocks) })) {
           const limit = command.quote.maxBlocks;
           const contentIds = command.contentIds.slice(0, limit);
           const maxPayment = contentIds.reduce((sum, id) => sum + BigInt(command.prices[id]!), 0n);
@@ -805,6 +867,27 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
       scheduler: schedulerOwnership(adapter.snapshot()),
     }));
     if (previous) {
+      await registerStagedManifest(task);
+      // 先从可靠验货记录补齐本地暂存和计划，再投递重连事实，避免过期重新采购。
+      const recovered: Array<() => Promise<void>> = [];
+      for (const request of Object.values(adapter.snapshot().requests)) {
+        if (request.poolId !== null) continue;
+        const sessionId = deliverySessionId(started.taskId, request.id);
+        if (request.state === "rejected") {
+          await releaseDelivery(task.purchase, request.id, request.commandId);
+          continue;
+        }
+        if (request.state !== "pending" && request.state !== "unresolved") continue;
+        const record = await journalSessions.get(sessionId);
+        const marker = record?.evidence.find(name => name.startsWith("delivery-verified-at-"));
+        if (!marker) continue;
+        const protocol = await protocolFor(task, undefined, sessionId, recovered);
+        await protocol.restoreLocalDelivery(sessionId, marker.slice("delivery-verified-at-".length));
+      }
+      for (const report of recovered) {
+        await report();
+        if (task.stopped) return;
+      }
       for (const seller of Object.values(adapter.snapshot().sellers)) {
         await event(task, `reconnect-${task.runId}-${seller.id}`, { type: "seller", sellerId: seller.id, online: false });
       }
@@ -871,7 +954,7 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
           await quoteFact(task, link.quote);
         }
       }
-      else if (!task.manualPurchase && task.settings.buyerAutoPurchaseEnabled
+      else if (task.autoStartOnQuote
         && BigInt(link.quote.fullBlockPriceSatoshis) <= BigInt(task.settings.maxFullBlockPriceSatoshis)) {
         try { await start(task, link.quote.sessionId); }
         catch (error) {
@@ -889,6 +972,8 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
       sessions: journalSessions, raw: input.frame, owner: task.identity.owner, counterparty: link.offer.publicKeyHex, seed: task.seed,
       sessionIds: link.protocols.size ? link.protocols.keys() : undefined,
     });
+    if (kind === 6 && Object.values(task.purchase.adapter.snapshot().requests).some(request =>
+      request.poolId === null && request.state === "rejected" && deliverySessionId(task.purchase!.id, request.id) === sessionId)) return;
     const protocol = await protocolFor(task, link, sessionId);
     await protocol.onFrame({ sessionId, rawArtifact: input.frame, stream: stream(task, link) });
     if (task.progress?.sessionId === sessionId && ["close-unknown", "cancel-unknown"].includes(task.progress.phase)) {
@@ -899,16 +984,16 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
     }
   }
 
-  async function publishBitfsDemand(seed: string, requireExisting = false, manualPurchase = false): Promise<BitfsBuyerSnapshot> {
+  async function publishBitfsDemand(seed: string, requireExisting = false, autoStartOnQuote = false): Promise<BitfsBuyerSnapshot> {
     if (!isValidSeed(seed)) throw new Error("BitFS Seed Hash 无效");
     lifecycle.throwIfAborted();
     traceBitfs("buyer.demand.start", () => ({
-      seedHashHex: seed, requireExisting, manualPurchase,
+      seedHashHex: seed, requireExisting, autoStartOnQuote,
       hasLiveTask: downloads.has(seed),
     }));
     const current = downloads.get(seed);
     if (current) {
-      if (manualPurchase && !current.purchase && !current.manualPurchase) throw new Error("钱包已在查找这个文件");
+      if (!current.purchase && autoStartOnQuote !== current.autoStartOnQuote) throw new Error("钱包已在查找这个文件");
       traceBitfs("buyer.demand.reuse", () => ({
         seedHashHex: seed, runId: current.runId, taskId: current.purchase?.id,
         requestMessageId: current.requestId,
@@ -932,7 +1017,7 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
       const finished = new Promise<void>(resolve => { completeStop = resolve; });
       const settings = await options.settings();
       task = {
-        identity, seed, settings, manualPurchase, release, finished, completeStop, runId: crypto.randomUUID(),
+        identity, seed, settings, autoStartOnQuote, release, finished, completeStop, runId: crypto.randomUUID(),
         controller: new AbortController(), links: new Map(), supplementalDemands: new Set(), supplementalPublishing: 0, expiresAtMs: Date.now() + SEARCH_TIMEOUT_MS, tail: Promise.resolve(),
       };
       downloads.set(seed, task);
@@ -1088,8 +1173,8 @@ export function createBitfsBuyer(options: BitfsBuyerOptions) {
       else void handling;
       return input.type !== "closed";
     },
-    download: (seed: string, manualPurchase = false) => publishBitfsDemand(seed, false, manualPurchase),
-    resume: (seed: string) => publishBitfsDemand(seed, true),
+    download: (seed: string, autoStartOnQuote = false) => publishBitfsDemand(seed, false, autoStartOnQuote),
+    resume: (seed: string, autoStartOnQuote = false) => publishBitfsDemand(seed, true, autoStartOnQuote),
     async getDownload(seed: string) {
       const task = downloads.get(seed);
       return task ? snapshot(task) : readOther(seed);

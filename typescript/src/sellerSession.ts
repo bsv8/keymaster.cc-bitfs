@@ -67,6 +67,8 @@ export interface BitfsSellerProtocolPort {
     seedHashHex: string;
     /** 已验证买方公钥。 */
     counterpartyPublicKeyHex: string;
+    /** 报价命中时的宿主上下文（稳定仓身份）；实现须持久化并在交付时回传。 */
+    sellerContext?: string;
   }): Promise<void>;
   /** 处理一条已严格解析的入站 Artifact。 */
   onFrame(input: {
@@ -159,6 +161,8 @@ export class BitfsSellerSessionManager {
     quoteBytes: Uint8Array;
     /** 报价绑定的 Seed Hash。 */
     seedHashHex: string;
+    /** 报价命中时的宿主上下文；原样交给协议端口持久化，组件不解释其语义。 */
+    sellerContext?: string;
   }): Promise<boolean> {
     if (!this.deps.isCurrent()) return false;
     if (this.sessions.has(input.sessionId)) return false;
@@ -183,6 +187,7 @@ export class BitfsSellerSessionManager {
         quoteBytes: input.quoteBytes.slice(),
         seedHashHex: input.seedHashHex,
         counterpartyPublicKeyHex: input.publicKeyHex,
+        ...(input.sellerContext === undefined ? {} : { sellerContext: input.sellerContext }),
       });
       await this.deps.transport.open({
         sessionId: input.sessionId,

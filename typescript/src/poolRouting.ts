@@ -12,6 +12,13 @@ export function schedulerPoolSessionId(hostTaskId: string, poolId: string): stri
   return `pool-${hex(hash.digest())}`;
 }
 
+/** 无池交付日志按调度请求隔离，迟到响应仍能定位原请求。 */
+export function deliverySessionId(task: string, request: string): string {
+  const hash = new IncrementalSha256();
+  hash.update(new TextEncoder().encode(JSON.stringify([task, request])));
+  return `delivery-${hex(hash.digest())}`;
+}
+
 /** 新池按独立地址恢复；旧已开池仍使用原日志，不能迁移或丢弃签名责任。 */
 export async function readSchedulerPoolSessionId(sessions: BitfsSessionJournal, hostTaskId: string, pool: Pool): Promise<string> {
   const id = schedulerPoolSessionId(hostTaskId, pool.id);
@@ -59,7 +66,13 @@ export async function readPoolQuoteContext(sessions: BitfsSessionJournal, sessio
 export async function createSchedulerPoolSession(input: {
   sessions: BitfsSessionJournal; hostTaskId: string; poolId: string; quoteSessionId: string; nowMs: number;
 }): Promise<BitfsSessionRecord> {
-  const id = schedulerPoolSessionId(input.hostTaskId, input.poolId);
+  return createDeliverySession({ ...input, sessionId: schedulerPoolSessionId(input.hostTaskId, input.poolId) });
+}
+
+export async function createDeliverySession(input: {
+  sessions: BitfsSessionJournal; sessionId: string; quoteSessionId: string; nowMs: number;
+}): Promise<BitfsSessionRecord> {
+  const id = input.sessionId;
   const existing = await input.sessions.get(id);
   const source = await input.sessions.get(input.quoteSessionId);
   if (!source || source.role !== "buyer") throw new Error("BitFS 开池缺少报价来源");

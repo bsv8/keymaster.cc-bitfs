@@ -20,7 +20,7 @@ func (s *Seller) quoteForRequest(sessionID string, kind5 []byte) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	authorization, err := content.DecodePaymentAuthorization(request.PaymentAuthorizationCBOR)
+	authorization, err := content.DecodeNormalizedPaymentAuthorization(request.PaymentAuthorizationCBOR)
 	if err != nil {
 		return nil, err
 	}

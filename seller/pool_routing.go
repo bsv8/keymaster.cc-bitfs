@@ -45,7 +45,7 @@ func refundReference(artifact wire.Artifact) (pool.RefundTemplateTxID, error) {
 		if err != nil {
 			return pool.RefundTemplateTxID{}, err
 		}
-		authorization, err := content.DecodePaymentAuthorization(request.PaymentAuthorizationCBOR)
+		authorization, err := content.DecodeNormalizedPaymentAuthorization(request.PaymentAuthorizationCBOR)
 		if err != nil {
 			return pool.RefundTemplateTxID{}, err
 		}

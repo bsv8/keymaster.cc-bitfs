@@ -231,7 +231,7 @@ func decodeKind5(raw []byte) (*content.SignedContentRequest, *content.PaymentAut
 	if err != nil {
 		return nil, nil, err
 	}
-	authorization, err := content.DecodePaymentAuthorization(request.PaymentAuthorizationCBOR)
+	authorization, err := content.DecodeNormalizedPaymentAuthorization(request.PaymentAuthorizationCBOR)
 	if err != nil {
 		return nil, nil, err
 	}
