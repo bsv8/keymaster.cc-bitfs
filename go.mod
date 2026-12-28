@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/bsv-blockchain/go-sdk v1.7.2
-	github.com/bsv8/BitFSProtocol v0.8.0
+	github.com/bsv8/BitFSProtocol v0.9.0
 	golang.org/x/sys v0.49.0
 )
 

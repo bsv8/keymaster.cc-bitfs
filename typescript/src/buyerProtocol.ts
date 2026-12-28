@@ -4,6 +4,7 @@
 // BitFSProtocol 纯步骤验证/签名，且每个对外 Artifact 都先写入会话证据再发送。
 
 import {
+  MAX_CONTENT_BATCH_ITEMS,
   acceptBuyerQuote,
   decodeContentRequest,
   decodeSignedContentRequest,
@@ -1456,7 +1457,7 @@ export class BitfsBuyerProtocol {
     pool: BuyerPoolEvidence;
   }): Promise<{ contentIds: string[]; paidSatoshis: string }> {
     // 重启后设置可能改变；已持久化的旧批次仍按协议上限完成。
-    if (input.summary.contentHashes.length < 1 || input.summary.contentHashes.length > 16) {
+    if (input.summary.contentHashes.length < 1 || input.summary.contentHashes.length > MAX_CONTENT_BATCH_ITEMS) {
       throw new Error("BitFS 共享计划付款批次块数无效");
     }
     const priorState = await inspectBuyerPool(input.pool);

@@ -1,5 +1,6 @@
 // BitFS 同 Seed 下载计划：跨卖家共用唯一 Block 归属与每池付款预算。
 
+import { MAX_CONTENT_BATCH_ITEMS } from "bitfs-protocol";
 import type { BitfsStore } from "./ports.js";
 
 const FORMAT = "keymaster.bitfs-buyer-download-plan";
@@ -358,7 +359,7 @@ export function createBitfsBuyerDownloadPlan(input: {
       });
     },
     async claimNextBlocks(sessionId, priority, limit) {
-      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 16) throw new Error("BitFS 批次块数必须在 1–16 之间");
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_CONTENT_BATCH_ITEMS) throw new Error(`BitFS 批次块数必须在 1–${MAX_CONTENT_BATCH_ITEMS} 之间`);
       return mutate((plan) => {
         plan.priority = priority;
         if (plan.stopRequested || !plan.seedCompleted || !plan.blockHashesHex || plan.fileComplete) return { plan, result: [] };
